@@ -370,10 +370,13 @@ Return / Esc in the panel (the text view's delegate: orderOut, pending event,
     | SDL wake event) -> main loop: quick_panel.take() -> App.handleQuickPanel
     v
 submit: Window.submitQuickEntry                cancel: Window.cancelQuickEntry
-    | revealInGrid + showFull (a cut, no zoom)     | closeQuickEntryTerminal: despawn,
-    | hotkey.bringForward (unhide, activate)       |   hidden = false, compactSessions
-    | text kept in Window.quick until ready,       | (the app underneath never lost its
-    |   then terminal_actions.pasteText + Return   |  place: nothing to hand back)
+    | App.openQuickEntryWindow: moveSession into   | closeQuickEntryTerminal: despawn,
+    |   a new window of its own; Window.quick      |   hidden = false, compactSessions
+    |   moves with it (at max_windows: revealInGrid| (the app underneath never lost its
+    |   + showFull in the source window instead)   |  place: nothing to hand back)
+    | hotkey.bringForward (unhide, activate)
+    | text kept in Window.quick until ready,
+    |   then terminal_actions.pasteText + Return
     |   (the composer's Enter)
 ```
 

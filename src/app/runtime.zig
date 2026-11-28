@@ -1446,6 +1446,23 @@ const App = struct {
         }
     }
 
+    /// Move the quick entry terminal in `idx` of `src` (still out of its
+    /// grid) into a window of its own, so closing it leaves `src` as it was.
+    /// Null when no window can be opened; the terminal is then still in `src`.
+    fn openQuickEntryWindow(self: *App, src: *Window, idx: usize) ?*Window {
+        if (self.pending_new_window != null or self.windows.items.len >= max_windows) return null;
+        const session = src.sessions[idx];
+        // moveSession takes visible terminals only.
+        session.hidden = false;
+        self.pending_new_window = cascadedRequest(src, null, .{ .window = src, .idx = idx });
+        self.createWindowFromRequest();
+        for (self.windows.items) |w| {
+            if (w != src and findSessionIndexById(w.sessions, session.id) != null) return w;
+        }
+        session.hidden = true;
+        return null;
+    }
+
     fn handleControlClose(self: *App, pending: *control.PendingClose, now: i64) void {
         if (pending.request.session_id) |session_id| {
             if (self.findSession(session_id)) |ref| {
@@ -2646,8 +2663,9 @@ const Window = struct {
     }
 
     /// Return in the quick entry panel: bring Cadre forward on the terminal
-    /// started for it, in full view, and send `text` (owned) to its Claude,
-    /// now or as soon as it is up.
+    /// started for it, in a window of its own, and send `text` (owned) to its
+    /// Claude, now or as soon as it is up. With no window to spare it opens in
+    /// full view in this window's grid instead.
     fn submitQuickEntry(self: *Window, text: []const u8, now: i64) void {
         const quick = if (self.quick) |*q| q else {
             self.app.allocator.free(text);
@@ -2655,13 +2673,19 @@ const Window = struct {
         };
         quick.text = text;
         const session_id = quick.session_id;
-        if (findSessionIndexById(self.sessions, session_id)) |idx| {
+        const idx = findSessionIndexById(self.sessions, session_id) orelse return self.tickQuickEntry(now);
+        const home = self.app.openQuickEntryWindow(self, idx) orelse blk: {
             self.revealInGrid(idx);
             // The reveal sorted it into the grid: look it up again.
             if (findSessionIndexById(self.sessions, session_id)) |shown| self.showFull(shown, now);
+            break :blk self;
+        };
+        if (home != self) {
+            home.quick = self.quick;
+            self.quick = null;
         }
-        hotkey.bringForward(self.pw.window);
-        self.tickQuickEntry(now);
+        hotkey.bringForward(home.pw.window);
+        home.tickQuickEntry(now);
     }
 
     /// Esc in the quick entry panel: close the terminal started for it. The
