@@ -68,6 +68,7 @@ pub fn makeUiHost(
     views: []const SessionViewState,
     focused_has_foreground_process: bool,
     theme: *const colors_mod.Theme,
+    voice_on: ?bool,
 ) ui_mod.UiHost {
     for (sessions, 0..) |session, i| {
         const claude_live = session.claude_title_live or session.claude_fg_live;
@@ -88,6 +89,7 @@ pub fn makeUiHost(
             .claude_live = claude_live,
             .approval_pending = if (i < views.len) views[i].approval_pending else false,
             .persist_index = session.persist_index,
+            .voice_muted = session.voice_muted,
             .term_h_px = session.pty_size.ws_ypixel,
             .prompt_box = if (claude_live and session.isVisible() and !scrolled_back)
                 if (session.terminal) |*terminal| prompt_box.find(terminal) else null
@@ -125,5 +127,6 @@ pub fn makeUiHost(
         .animating_rect = animating_rect,
         .sessions = buffer[0..sessions.len],
         .theme = theme,
+        .voice_on = voice_on,
     };
 }

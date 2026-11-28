@@ -419,7 +419,7 @@ fn renderDiagonals(renderer: *c.SDL_Renderer, m: Metrics, spec: BoxSpec, color: 
     }
 }
 
-fn drawThickLine(renderer: *c.SDL_Renderer, x1: f32, y1: f32, x2: f32, y2: f32, thickness: f32, color: c.SDL_Color) void {
+pub fn drawThickLine(renderer: *c.SDL_Renderer, x1: f32, y1: f32, x2: f32, y2: f32, thickness: f32, color: c.SDL_Color) void {
     const dx = x2 - x1;
     const dy = y2 - y1;
     const len = @sqrt(dx * dx + dy * dy);

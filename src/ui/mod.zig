@@ -14,6 +14,7 @@ pub const recent_folders_overlay = @import("components/recent_folders_overlay.zi
 pub const hidden_switcher = @import("components/hidden_switcher.zig");
 pub const hidden_indicator = @import("components/hidden_indicator.zig");
 pub const pill_group = @import("components/pill_group.zig");
+pub const voice_pill = @import("components/voice_pill.zig");
 pub const toast = @import("components/toast.zig");
 pub const escape_hold = @import("components/escape_hold.zig");
 pub const restart_buttons = @import("components/restart_buttons.zig");

@@ -7,7 +7,8 @@ const types = @import("../types.zig");
 const UiComponent = @import("../component.zig").UiComponent;
 const dpi = @import("../../dpi.zig");
 const FirstFrameGuard = @import("../first_frame_guard.zig").FirstFrameGuard;
-const ExpandingOverlay = @import("expanding_overlay.zig").ExpandingOverlay;
+const expanding_overlay = @import("expanding_overlay.zig");
+const ExpandingOverlay = expanding_overlay.ExpandingOverlay;
 
 const Shortcut = struct { key: []const u8, desc: []const u8 };
 const shortcuts = [_]Shortcut{
@@ -51,7 +52,7 @@ pub const HelpOverlayComponent = struct {
     overlay: ExpandingOverlay = ExpandingOverlay.init(0, help_button_margin, help_button_size_small, help_button_size_large, help_button_animation_duration_ms),
     cache: ?*Cache = null,
     first_frame: FirstFrameGuard = .{},
-    const help_button_size_small: c_int = 40;
+    const help_button_size_small: c_int = expanding_overlay.pill_size;
     const help_button_size_large: c_int = 440;
     const help_button_margin: c_int = 20;
     const help_button_animation_duration_ms: i64 = 200;
@@ -163,7 +164,7 @@ pub const HelpOverlayComponent = struct {
 
     fn renderQuestionMark(_: *HelpOverlayComponent, renderer: *c.SDL_Renderer, rect: geom.Rect, ui_scale: f32, assets: *types.UiAssets, theme: *const colors.Theme) void {
         const cache = assets.font_cache orelse return;
-        const font_size = dpi.scale(@max(12, @min(20, @divFloor(rect.h, 2))), ui_scale);
+        const font_size = expanding_overlay.glyphPx(rect.h, ui_scale);
         const fonts = cache.get(font_size) catch return;
 
         const question_mark = "⌘?";

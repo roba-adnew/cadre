@@ -53,6 +53,7 @@ const terminal_history = @import("terminal_history.zig");
 const tmux = @import("../tmux.zig");
 const host_mod = @import("../os/host.zig");
 const shell = @import("../shell.zig");
+const voice_switch = @import("../voice_switch.zig");
 
 const log = std.log.scoped(.runtime);
 extern "c" fn tcgetpgrp(fd: posix.fd_t) posix.pid_t;
@@ -1212,6 +1213,10 @@ fn agentNameTaken(sessions: []const *SessionState, name: []const u8) bool {
 /// into it: its first paint can come in pieces. By-eye knob.
 const quick_entry_settle_ms: i64 = 150;
 
+/// How often the voice switch's file is looked at, so a flip made elsewhere
+/// (`touch ~/.claude/tts/off`) shows.
+const voice_poll_ms: i64 = 1000;
+
 // "hosting" badge state for the hidden switcher. Detection spawns
 // subprocesses, so it only polls while the switcher modal is open.
 const hosting_poll_interval_ms: i64 = 5000;
@@ -1257,6 +1262,9 @@ const App = struct {
     last_focused: ?*Window,
     /// Cmd+Shift+N request, fulfilled after the event drain.
     pending_new_window: ?NewWindowRequest,
+    /// `UiHost.voice_on`, looked up every `voice_poll_ms`.
+    voice_on: ?bool,
+    voice_checked_ms: i64,
     /// Window to tear down at the end of this frame.
     closing_window: ?*Window,
     /// Session move between two existing windows, applied after every
@@ -1461,6 +1469,26 @@ const App = struct {
         }
         session.hidden = true;
         return null;
+    }
+
+    fn pollVoice(self: *App, now: i64) void {
+        if (now - self.voice_checked_ms < voice_poll_ms) return;
+        self.voice_checked_ms = now;
+        const home = std.posix.getenv("HOME") orelse return;
+        self.voice_on = voice_switch.isOn(home);
+        if (self.voice_on == null) return;
+        for (self.pool.items) |session| {
+            if (session.spawned) session.voice_muted = voice_switch.isMuted(home, session.persist_index);
+        }
+    }
+
+    fn toggleVoice(self: *App, now: i64) void {
+        const on = self.voice_on orelse return;
+        voice_switch.set(std.posix.getenv("HOME") orelse return, !on);
+        log.info("voice readout turned {s}", .{if (on) "off" else "on"});
+        // Look again at once, so the switch shows what the click did.
+        self.voice_checked_ms = 0;
+        self.pollVoice(now);
     }
 
     fn handleControlClose(self: *App, pending: *control.PendingClose, now: i64) void {
@@ -2435,7 +2463,16 @@ const Window = struct {
         };
         try self.ui.register(help_component);
 
-        const pill_group_component = try ui_mod.pill_group.PillGroupComponent.create(allocator, help_comp_ptr, self.recent_folders_comp_ptr, self.worktree_comp_ptr, hidden_indicator_comp_ptr);
+        // Voice on/off for every terminal; above the pills that slide out from under the menu.
+        const voice_pill_comp_ptr = try allocator.create(ui_mod.voice_pill.VoicePillComponent);
+        voice_pill_comp_ptr.* = .{ .allocator = allocator };
+        try self.ui.register(.{
+            .ptr = voice_pill_comp_ptr,
+            .vtable = &ui_mod.voice_pill.VoicePillComponent.vtable,
+            .z_index = 1001,
+        });
+
+        const pill_group_component = try ui_mod.pill_group.PillGroupComponent.create(allocator, help_comp_ptr, self.recent_folders_comp_ptr, self.worktree_comp_ptr, hidden_indicator_comp_ptr, voice_pill_comp_ptr);
         try self.ui.register(pill_group_component);
         const toast_component = try ui_mod.toast.ToastComponent.init(allocator);
         try self.ui.register(toast_component.asComponent());
@@ -3406,6 +3443,7 @@ const Window = struct {
             self.session_interaction_component.viewSlice(),
             focused_has_foreground_process,
             &app.theme,
+            app.voice_on,
         );
         var event_ui_host = host_snapshot;
         ui_host.applyMouseContext(&self.ui, &event_ui_host, &scaled_event);
@@ -4215,6 +4253,7 @@ const Window = struct {
             self.session_interaction_component.viewSlice(),
             focused_has_foreground_process,
             &app.theme,
+            app.voice_on,
         );
         ui_update_host.text_entry_open = self.textEntryOpen();
         self.ui.update(&ui_update_host);
@@ -4601,6 +4640,7 @@ const Window = struct {
                     self.session_interaction_component.viewSlice(),
                     focused_has_foreground,
                     &app.theme,
+                    app.voice_on,
                 );
                 switch (self.reader_overlay_component.toggle(&host_snapshot, now)) {
                     .opened => {
@@ -4688,6 +4728,15 @@ const Window = struct {
                 self.composer_height = height;
                 self.applyTerminalLayout();
             },
+            .ToggleVoice => app.toggleVoice(now),
+            .ToggleTerminalVoice => |idx| {
+                if (idx >= sessions.len or !sessions[idx].spawned) continue;
+                const session = sessions[idx];
+                const home = std.posix.getenv("HOME") orelse continue;
+                session.voice_muted = !session.voice_muted;
+                voice_switch.setMuted(home, session.persist_index, session.voice_muted);
+                log.info("voice readout {s} for terminal {d}", .{ if (session.voice_muted) "muted" else "unmuted", session.persist_index });
+            },
         };
         if (self.refreshGridReserves(&ui_update_host)) self.applyTerminalLayout();
 
@@ -4773,6 +4822,7 @@ const Window = struct {
             self.session_interaction_component.viewSlice(),
             focused_has_foreground_process,
             &app.theme,
+            app.voice_on,
         );
 
         // E2E harness observability (no-op unless CADRE_TEST_MODE is set).
@@ -5098,6 +5148,8 @@ pub fn run() !void {
     app.pool = .{};
     app.last_focused = null;
     app.pending_new_window = null;
+    app.voice_on = null;
+    app.voice_checked_ms = 0;
     app.closing_window = null;
     app.pending_move = null;
     app.pending_drag_out = null;
@@ -5219,6 +5271,7 @@ pub fn run() !void {
         if (!app.running) break;
         app.createWindowFromRequest();
         if (hotkey.take()) app.openQuickEntry(now);
+        app.pollVoice(now);
         if (quick_panel.take(allocator)) |panel_event| app.handleQuickPanel(panel_event, now);
 
         app.loop.run(.no_wait) catch |err| {

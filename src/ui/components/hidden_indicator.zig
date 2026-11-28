@@ -3,10 +3,10 @@ const c = @import("../../c.zig");
 const types = @import("../types.zig");
 const component = @import("../component.zig");
 const geom = @import("../../geom.zig");
-const dpi = @import("../../dpi.zig");
 const primitives = @import("../../gfx/primitives.zig");
 const search_utils = @import("search_utils.zig");
-const ExpandingOverlay = @import("expanding_overlay.zig").ExpandingOverlay;
+const expanding_overlay = @import("expanding_overlay.zig");
+const ExpandingOverlay = expanding_overlay.ExpandingOverlay;
 const HiddenSwitcherComponent = @import("hidden_switcher.zig").HiddenSwitcherComponent;
 
 /// Top-right count pill for hidden terminals — a fourth indicator next to the
@@ -15,9 +15,9 @@ const HiddenSwitcherComponent = @import("hidden_switcher.zig").HiddenSwitcherCom
 pub const HiddenIndicatorComponent = struct {
     allocator: std.mem.Allocator,
     switcher: *HiddenSwitcherComponent,
-    // Slot 3: right after worktree(2)/recent-folders(1)/help(0). Same 40px size and
-    // 20px margin as those pills (kept Closed; we only use it for slot positioning).
-    overlay: ExpandingOverlay = ExpandingOverlay.init(3, 20, 40, 40, 1),
+    // The slot is set by the pill group. Same size and margin as the other pills
+    // (kept Closed; we only use it for slot positioning).
+    overlay: ExpandingOverlay = ExpandingOverlay.init(3, 20, expanding_overlay.pill_size, expanding_overlay.pill_size, 1),
     hovered: bool = false,
 
     pub const vtable = component.UiComponent.VTable{
@@ -87,7 +87,7 @@ pub const HiddenIndicatorComponent = struct {
         _ = c.SDL_SetRenderDrawColor(renderer, border.r, border.g, border.b, 255);
         primitives.drawRoundedBorder(renderer, rect, radius);
 
-        const font_size = dpi.scale(@max(12, @min(20, @divFloor(rect.h, 2))), host.ui_scale);
+        const font_size = expanding_overlay.glyphPx(rect.h, host.ui_scale);
         const fonts = font_cache.get(font_size) catch return;
         var buf: [8]u8 = undefined;
         const label = std.fmt.bufPrint(&buf, "{d}", .{n}) catch return;

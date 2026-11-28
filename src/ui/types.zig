@@ -36,6 +36,8 @@ pub const SessionUiInfo = struct {
     /// Claude Code's input box on this pane's screen, while it shows there
     /// (looked for only where Claude is live).
     prompt_box: ?PromptBox = null,
+    /// This terminal's own voice switch is off.
+    voice_muted: bool = false,
 
     /// Spawned but pulled out of the grid — listed by the hidden-terminals switcher.
     pub fn isHidden(self: SessionUiInfo) bool {
@@ -168,6 +170,9 @@ pub const UiHost = struct {
     /// An overlay that types into its own field (find bar, switcher filter, ...)
     /// is open, so the composer hands SDL text input back to it.
     text_entry_open: bool = false,
+    /// Voice readout of Claude's replies (voice_switch.zig): null when it isn't
+    /// installed, else whether it is on.
+    voice_on: ?bool = null,
 };
 
 pub const UiAction = union(enum) {
@@ -223,6 +228,10 @@ pub const UiAction = union(enum) {
     SetComposerHeight: c_int,
     /// Store a terminal's unsent draft so it survives a Cadre restart.
     SaveComposerDraft: ComposerDraftAction,
+    /// The voice pill: turn voice readout off everywhere if on, on if off.
+    ToggleVoice: void,
+    /// The composer's mic: mute the terminal at this index, or unmute it.
+    ToggleTerminalVoice: usize,
 };
 
 /// Persist a terminal's unsent composer draft (empty clears it).

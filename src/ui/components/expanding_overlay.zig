@@ -3,11 +3,14 @@ const geom = @import("../../geom.zig");
 const easing = @import("../../anim/easing.zig");
 const dpi = @import("../../dpi.zig");
 
-/// 1.0 = the top-right pill strip sits at its normal place; 0.0 = slid off the
-/// right edge. Driven by the pill group's hover tray so the pills stay out of the
-/// way until the user asks for them. All pills share it, so it is one global.
-// ponytail: module global, pass a reveal factor per rect() call if a second strip ever exists
-pub var reveal: f32 = 1.0;
+/// A closed pill's side, and the space between two pills (points).
+pub const pill_size: c_int = 28;
+pub const pill_gap: c_int = 10;
+
+/// Size for a closed pill's glyph: half the pill, in render pixels.
+pub fn glyphPx(rect_h: c_int, ui_scale: f32) c_int {
+    return std.math.clamp(@divFloor(rect_h, 2), dpi.scale(10, ui_scale), dpi.scale(20, ui_scale));
+}
 
 pub const ExpandingOverlay = struct {
     state: State = .Closed,
@@ -20,6 +23,10 @@ pub const ExpandingOverlay = struct {
     large_size: c_int,
     duration_ms: i64,
     content_height: c_int = 0,
+    /// 1.0 = the pill sits at its place in the top-right strip; 0.0 = slid off
+    /// the right edge. Set each frame by its window's pill group, so the pills
+    /// stay out of the way until the user asks for them.
+    shown: f32 = 1.0,
 
     pub const State = enum { Closed, Expanding, Open, Collapsing };
 
@@ -77,9 +84,9 @@ pub const ExpandingOverlay = struct {
         _ = window_height;
         const margin = dpi.scale(self.margin, ui_scale);
         const size = self.currentSize(now, ui_scale);
-        const spacing = dpi.scale(self.small_size + self.margin, ui_scale);
+        const spacing = dpi.scale(self.small_size + pill_gap, ui_scale);
         const x_home = window_width - margin - size - @as(c_int, @intCast(self.slot)) * spacing;
-        const hidden_shift = @as(f32, @floatFromInt(window_width - x_home)) * (1.0 - reveal);
+        const hidden_shift = @as(f32, @floatFromInt(window_width - x_home)) * (1.0 - self.shown);
         const x = x_home + @as(c_int, @intFromFloat(hidden_shift));
         const y = margin;
 
@@ -108,16 +115,14 @@ pub const ExpandingOverlay = struct {
     }
 };
 
-test "reveal slides the pill strip off the right edge" {
-    const overlay = ExpandingOverlay.init(1, 20, 40, 40, 1);
-    reveal = 1.0;
+test "shown slides a pill off the right edge" {
+    var overlay = ExpandingOverlay.init(1, 20, 40, 40, 1);
     const home = overlay.rect(0, 800, 600, 1.0);
-    try std.testing.expectEqual(@as(c_int, 800 - 20 - 40 - 60), home.x);
-    reveal = 0.0;
+    try std.testing.expectEqual(@as(c_int, 800 - 20 - 40 - 50), home.x);
+    overlay.shown = 0.0;
     const gone = overlay.rect(0, 800, 600, 1.0);
     try std.testing.expectEqual(@as(c_int, 800), gone.x);
-    reveal = 0.5;
+    overlay.shown = 0.5;
     const half = overlay.rect(0, 800, 600, 1.0);
     try std.testing.expect(half.x > home.x and half.x < gone.x);
-    reveal = 1.0;
 }

@@ -8,7 +8,8 @@ const types = @import("../types.zig");
 const UiComponent = @import("../component.zig").UiComponent;
 const dpi = @import("../../dpi.zig");
 const FirstFrameGuard = @import("../first_frame_guard.zig").FirstFrameGuard;
-const ExpandingOverlay = @import("expanding_overlay.zig").ExpandingOverlay;
+const expanding_overlay = @import("expanding_overlay.zig");
+const ExpandingOverlay = expanding_overlay.ExpandingOverlay;
 const flowing_line = @import("flowing_line.zig");
 const search_utils = @import("search_utils.zig");
 const font_cache_mod = @import("../../font_cache.zig");
@@ -31,7 +32,7 @@ pub const RecentFoldersOverlayComponent = struct {
 
     search_query: std.ArrayList(u8) = .{},
 
-    const button_size_small: c_int = 40;
+    const button_size_small: c_int = expanding_overlay.pill_size;
     const button_size_large: c_int = 400;
     const button_margin: c_int = 20;
     const button_animation_duration_ms: i64 = 200;
@@ -373,7 +374,7 @@ pub const RecentFoldersOverlayComponent = struct {
 
     fn renderGlyph(_: *RecentFoldersOverlayComponent, renderer: *c.SDL_Renderer, rect: geom.Rect, ui_scale: f32, assets: *types.UiAssets, theme: *const colors.Theme) void {
         const cache = assets.font_cache orelse return;
-        const font_size = dpi.scale(@max(12, @min(20, @divFloor(rect.h, 2))), ui_scale);
+        const font_size = expanding_overlay.glyphPx(rect.h, ui_scale);
         const fonts = cache.get(font_size) catch return;
 
         const glyph = "⌘O";

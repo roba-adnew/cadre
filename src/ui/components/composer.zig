@@ -17,8 +17,12 @@
 // keys reach the dialog. A small toggle on the rule under the box turns the
 // composer off, for typing into Claude's own input (its "/" and "@" menus),
 // and on again; the box slides away and back, since on and off look alike once
-// settled. Off never carries over: a new input box always starts with the
-// composer on. A click on the terminal leaves the keyboard in the box.
+// settled. Its icon says which input has the keyboard: a pencil for the box, a
+// shell prompt for Claude's own. Off never carries over: a new input box
+// always starts with the composer on. A click on the terminal leaves the
+// keyboard in the box. Left of the toggle sits this terminal's switch for
+// voice readout of Claude's replies (voice_switch.zig), when that is
+// installed; the switch for every terminal at once is the voice pill.
 //
 // The box would hide anything in Claude's own input, so while that input holds
 // text (a message recalled with the up arrow, something typed or pasted there)
@@ -43,8 +47,8 @@ const UiRoot = @import("../root.zig").UiRoot;
 const FirstFrameGuard = @import("../first_frame_guard.zig").FirstFrameGuard;
 const view_mod = @import("composer_view.zig");
 const renderer_mod = @import("../../render/renderer.zig");
-const search_utils = @import("search_utils.zig");
 const easing = @import("../../anim/easing.zig");
+const icons = @import("../../gfx/icons.zig");
 
 const log = std.log.scoped(.composer);
 
@@ -86,10 +90,8 @@ const fallback_delay_ms: i64 = 3000;
 /// holds still instead of following (`steady`).
 const paste_settle_ms: i64 = 1500;
 const paste_drop_rows: u16 = 4;
-/// The toggle on the rule under Claude's input box: what a click does.
-const toggle_hide = " hide ";
-const toggle_show = " show ";
-const toggle_cells: c_int = toggle_hide.len;
+/// Width of each button on the rule under Claude's input box.
+const toggle_cells: c_int = 3;
 /// The toggle slides the box away below the window, and back: on and off look
 /// the same once settled (Claude's input is drawn just like the box), so the
 /// move is what shows which way it went.
@@ -361,6 +363,14 @@ pub fn toggleRect(surface: Surface, spot: PromptBox) ?Rect {
     };
 }
 
+/// The voice switch's place: left of the toggle, a cell of rule between them.
+pub fn micRect(surface: Surface, spot: PromptBox) ?Rect {
+    var rect = toggleRect(surface, spot) orelse return null;
+    rect.x -= (toggle_cells + 1) * surface.font.cell_w;
+    if (rect.x < surface.x + types.prompt_gutter_cols * surface.font.cell_w) return null;
+    return rect;
+}
+
 /// Box docked to the bottom of `area`, tall enough for `content_h` (render
 /// px), between one line and 40% of the area; past that the text scrolls.
 pub fn composerRect(area: Rect, content_h: c_int, ui_scale: f32) Rect {
@@ -439,10 +449,11 @@ pub const ComposerComponent = struct {
     animate: bool = true,
     /// Where the toggle is drawn; null when Claude's input box isn't up.
     toggle_rect: ?Rect = null,
-    /// Size of the font the toggle's label is set in (the pane's).
-    toggle_px: c_int = 0,
-    toggle_tex: ?search_utils.TextTex = null,
-    toggle_key: ?ToggleKey = null,
+    /// Where the terminal's voice switch is drawn; null with the toggle, or
+    /// with no voice.
+    mic_rect: ?Rect = null,
+    /// How that switch looks, as of the last update.
+    mic: ?Mic = null,
     /// How far the box reaches above Claude's input box (`promptLift`).
     lift: ?types.PromptLift = null,
     style_key: ?StyleKey = null,
@@ -501,8 +512,11 @@ pub const ComposerComponent = struct {
     };
 
     const Slide = struct { from: f32, to: f32, start_ms: i64 };
+    /// The terminal's voice switch: talking, quiet because voice is off
+    /// everywhere (the voice pill), or muted on its own.
+    const Mic = enum { on, silenced, muted };
+
     const StyleKey = struct { on_prompt: bool, padded: bool, font: types.TermFont, window_h: c_int, font_generation: u64 };
-    const ToggleKey = struct { hidden: bool, hover: bool, px: c_int, color: c.SDL_Color };
 
     const vtable = UiComponent.VTable{
         .handleEvent = handleEventFn,
@@ -522,6 +536,14 @@ pub const ComposerComponent = struct {
                     self.flipToggle();
                     self.first_frame.markTransition();
                     log.info("composer turned {s} with its toggle", .{if (self.user_hidden) "off" else "on"});
+                }
+                return true;
+            }
+            if (self.overMic(@intFromFloat(event.button.x), @intFromFloat(event.button.y))) {
+                if (event.type == c.SDL_EVENT_MOUSE_BUTTON_DOWN and event.button.button == c.SDL_BUTTON_LEFT) {
+                    out.append(.{ .ToggleTerminalVoice = host.focused_session }) catch |err| {
+                        log.warn("failed to queue the voice switch: {}", .{err});
+                    };
                 }
                 return true;
             }
@@ -784,7 +806,6 @@ pub const ComposerComponent = struct {
         const on: ?@FieldType(Placement, "on_prompt") = blk: {
             if (live) {
                 if (surfaceOf(host, host.focused_session)) |surface| {
-                    self.toggle_px = surface.font.px;
                     const spot = self.trackSpot(host, surface) orelse break :blk null;
                     break :blk .{ .spot = spot, .surface = surface };
                 }
@@ -794,6 +815,10 @@ pub const ComposerComponent = struct {
             break :blk null;
         };
         self.toggle_rect = if (on) |found| toggleRect(found.surface, found.spot) else null;
+        const mic = micLook(host);
+        if (mic != self.mic) self.first_frame.markTransition();
+        self.mic = mic;
+        self.mic_rect = if (on != null and mic != null) micRect(on.?.surface, on.?.spot) else null;
         const dock_anyway = live and on == null and self.fallbackDock(host);
         if (!live or on != null) {
             self.no_spot_since_ms = null;
@@ -921,6 +946,17 @@ pub const ComposerComponent = struct {
 
     fn overToggle(self: *const ComposerComponent, x: c_int, y: c_int) bool {
         const rect = self.toggle_rect orelse return false;
+        return geom.containsPoint(rect, x, y);
+    }
+
+    fn micLook(host: *const types.UiHost) ?Mic {
+        const everywhere = host.voice_on orelse return null;
+        if (host.focused_session < host.sessions.len and host.sessions[host.focused_session].voice_muted) return .muted;
+        return if (everywhere) .on else .silenced;
+    }
+
+    fn overMic(self: *const ComposerComponent, x: c_int, y: c_int) bool {
+        const rect = self.mic_rect orelse return false;
         return geom.containsPoint(rect, x, y);
     }
 
@@ -1097,7 +1133,7 @@ pub const ComposerComponent = struct {
     fn renderFn(ptr: *anyopaque, host: *const types.UiHost, renderer: *c.SDL_Renderer, assets: *types.UiAssets) void {
         const self: *ComposerComponent = @ptrCast(@alignCast(ptr));
         defer self.first_frame.markDrawn();
-        self.drawToggle(renderer, host, assets);
+        self.drawToggle(renderer, host);
         const line = host.theme.chromeBorder();
         // Unfocused Claude tiles show an empty strip where their box goes; a
         // click there focuses the tile and the live box moves in.
@@ -1122,41 +1158,35 @@ pub const ComposerComponent = struct {
         drawRowBorders(renderer, line, self.rect);
     }
 
-    /// The toggle, written into the rule under Claude's input box the way
-    /// Claude writes a session's name into the rule above it.
-    fn drawToggle(self: *ComposerComponent, renderer: *c.SDL_Renderer, host: *const types.UiHost, assets: *types.UiAssets) void {
-        const rect = self.toggle_rect orelse return;
+    /// The toggle and the voice switch, set into the rule under Claude's input
+    /// box the way Claude writes a session's name into the rule above it.
+    fn drawToggle(self: *ComposerComponent, renderer: *c.SDL_Renderer, host: *const types.UiHost) void {
         const theme = host.theme;
-        const hover = host.mouse_has_position and geom.containsPoint(rect, host.mouse_x, host.mouse_y);
-        // Off stands out: the keyboard is in Claude's input, not the composer.
-        const color = if (hover) theme.foreground else if (self.off) theme.accent else theme.chromeTextDim();
-        const key = ToggleKey{ .hidden = self.off, .hover = hover, .px = self.toggle_px, .color = color };
-        const fresh = if (self.toggle_key) |prev| !std.meta.eql(prev, key) else true;
-        if (fresh) {
-            if (self.toggle_tex) |old| c.SDL_DestroyTexture(old.tex);
-            self.toggle_tex = null;
-            self.toggle_key = key;
-            const cache = assets.font_cache orelse return;
-            const fonts = cache.get(self.toggle_px) catch |err| {
-                log.warn("no font for the composer toggle: {}", .{err});
-                return;
-            };
-            self.toggle_tex = search_utils.makeTextTexture(self.allocator, renderer, fonts.regular, if (self.off) toggle_show else toggle_hide, color) catch |err| blk: {
-                log.warn("failed to draw the composer toggle: {}", .{err});
-                break :blk null;
-            };
+        if (self.toggle_rect) |rect| {
+            // Off stands out: the keyboard is in Claude's input, not the composer.
+            const color = if (hovered(host, rect)) theme.foreground else if (self.off) theme.accent else theme.chromeTextDim();
+            blankRule(renderer, theme, rect);
+            if (self.off) icons.prompt(renderer, rect, color) else icons.pencil(renderer, rect, color);
         }
-        const tex = self.toggle_tex orelse return;
-        // Blank the stretch of rule under the label.
+        if (self.mic_rect) |rect| {
+            const mic = self.mic orelse return;
+            // Red is this terminal's own mute; quiet only because voice is off
+            // everywhere, it is crossed out in the toggle's grey.
+            const color = if (mic == .muted) theme.palette[9] else if (hovered(host, rect)) theme.foreground else theme.chromeTextDim();
+            blankRule(renderer, theme, rect);
+            icons.mic(renderer, rect, color, mic != .on, theme.background);
+        }
+    }
+
+    fn hovered(host: *const types.UiHost, rect: Rect) bool {
+        return host.mouse_has_position and geom.containsPoint(rect, host.mouse_x, host.mouse_y);
+    }
+
+    /// Blank the stretch of rule under a button.
+    fn blankRule(renderer: *c.SDL_Renderer, theme: *const colors.Theme, rect: Rect) void {
         const bg = theme.background;
         _ = c.SDL_SetRenderDrawColor(renderer, bg.r, bg.g, bg.b, 255);
         _ = c.SDL_RenderFillRect(renderer, &c.SDL_FRect{ .x = @floatFromInt(rect.x), .y = @floatFromInt(rect.y), .w = @floatFromInt(rect.w), .h = @floatFromInt(rect.h) });
-        _ = c.SDL_RenderTexture(renderer, tex.tex, null, &c.SDL_FRect{
-            .x = @floatFromInt(rect.x + @divFloor(rect.w - tex.w, 2)),
-            .y = @floatFromInt(rect.y + @divFloor(rect.h - tex.h, 2)),
-            .w = @floatFromInt(tex.w),
-            .h = @floatFromInt(tex.h),
-        });
     }
 
     /// Grid: a tile's unsent draft while the box is on another tile, written
@@ -1260,7 +1290,7 @@ pub const ComposerComponent = struct {
 
     fn hitTestFn(ptr: *anyopaque, _: *const types.UiHost, x: c_int, y: c_int) bool {
         const self: *ComposerComponent = @ptrCast(@alignCast(ptr));
-        return (self.visible and geom.containsPoint(self.rect, x, y)) or self.overToggle(x, y);
+        return (self.visible and geom.containsPoint(self.rect, x, y)) or self.overToggle(x, y) or self.overMic(x, y);
     }
 
     fn wantsFrameFn(ptr: *anyopaque, _: *const types.UiHost) bool {
@@ -1274,7 +1304,6 @@ pub const ComposerComponent = struct {
         const self: *ComposerComponent = @ptrCast(@alignCast(ptr));
         if (self.view) |*view| view.destroy();
         if (self.preview_font) |font| c.TTF_CloseFont(font);
-        if (self.toggle_tex) |tex| c.SDL_DestroyTexture(tex.tex);
         var it = self.drafts.valueIterator();
         while (it.next()) |text| self.allocator.free(text.*);
         self.drafts.deinit(self.allocator);
@@ -1802,7 +1831,14 @@ test "the toggle sits on the rule under Claude's input box, a cell from its righ
     try testing.expectEqual(@as(c_int, 20), rect.h);
     try testing.expectEqual(@as(c_int, pad + 79 * 10), rect.x + rect.w); // the last column stays rule
     try testing.expectEqual(toggle_cells * 10, rect.w);
-    pane.cols = 6;
+    // The voice switch: left of it, a cell of rule between.
+    const mic = micRect(pane, .{ .top_rule = 30, .first = 31, .last = 31 }) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(rect.y, mic.y);
+    try testing.expectEqual(rect.x - 10, mic.x + mic.w);
+    pane.cols = 8;
+    try testing.expect(toggleRect(pane, .{ .top_rule = 30, .first = 31, .last = 31 }) != null);
+    try testing.expect(micRect(pane, .{ .top_rule = 30, .first = 31, .last = 31 }) == null);
+    pane.cols = 5;
     try testing.expect(toggleRect(pane, .{ .top_rule = 30, .first = 31, .last = 31 }) == null);
 }
 

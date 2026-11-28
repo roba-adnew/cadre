@@ -1,11 +1,13 @@
 const std = @import("std");
 const c = @import("../../c.zig");
 const types = @import("../types.zig");
+const colors = @import("../../colors.zig");
 const UiComponent = @import("../component.zig").UiComponent;
 const HelpOverlayComponent = @import("help_overlay.zig").HelpOverlayComponent;
 const WorktreeOverlayComponent = @import("worktree_overlay.zig").WorktreeOverlayComponent;
 const RecentFoldersOverlayComponent = @import("recent_folders_overlay.zig").RecentFoldersOverlayComponent;
 const HiddenIndicatorComponent = @import("hidden_indicator.zig").HiddenIndicatorComponent;
+const VoicePillComponent = @import("voice_pill.zig").VoicePillComponent;
 
 const expanding_overlay = @import("expanding_overlay.zig");
 const ExpandingOverlay = expanding_overlay.ExpandingOverlay;
@@ -13,12 +15,13 @@ const geom = @import("../../geom.zig");
 const dpi = @import("../../dpi.zig");
 const easing = @import("../../anim/easing.zig");
 const primitives = @import("../../gfx/primitives.zig");
+const icons = @import("../../gfx/icons.zig");
 const FirstFrameGuard = @import("../first_frame_guard.zig").FirstFrameGuard;
 
-// Pill geometry shared by every pill (see hidden_indicator / help overlays).
+// Pill geometry shared by every pill (see expanding_overlay).
 const pill_margin: c_int = 20;
-const pill_size: c_int = 40;
-const max_slots: c_int = 4;
+const pill_size = expanding_overlay.pill_size;
+const pill_gap = expanding_overlay.pill_gap;
 // The tray icon: half a pill, set in from the corner.
 const tray_margin: c_int = 12;
 const tray_size: c_int = 20;
@@ -26,20 +29,52 @@ const tray_size: c_int = 20;
 const live_pane = c.SDL_Color{ .r = 0xFF, .g = 0xA6, .b = 0x2B, .a = 255 };
 const reveal_duration_ms: i64 = 180;
 
+/// A slide in (1) or out (0) over `reveal_duration_ms`.
+const Reveal = struct {
+    from: f32 = 0,
+    target: f32 = 0,
+    start_ms: i64 = 0,
+
+    fn at(self: Reveal, now: i64) f32 {
+        const elapsed = @as(f32, @floatFromInt(now - self.start_ms));
+        const t = @min(1.0, elapsed / @as(f32, @floatFromInt(reveal_duration_ms)));
+        return self.from + (self.target - self.from) * easing.easeInOutCubic(t);
+    }
+
+    /// True when the target changed.
+    fn set(self: *Reveal, target: f32, now: i64) bool {
+        if (self.target == target) return false;
+        self.from = self.at(now);
+        self.target = target;
+        self.start_ms = now;
+        return true;
+    }
+};
+
+/// The top-right corner: a tray icon that, hovered, slides in the voice pill
+/// and a menu pill; the menu pill, hovered, slides the other pills (help,
+/// recent folders, worktree, hidden terminals) out from under it.
 pub const PillGroupComponent = struct {
     allocator: std.mem.Allocator,
     help: *HelpOverlayComponent,
     recent_folders: *RecentFoldersOverlayComponent,
     worktree: *WorktreeOverlayComponent,
     hidden_indicator: *HiddenIndicatorComponent,
+    voice: *VoicePillComponent,
     last_help_state: ExpandingOverlay.State = .Closed,
     last_recent_folders_state: ExpandingOverlay.State = .Closed,
     last_worktree_state: ExpandingOverlay.State = .Closed,
-    reveal_from: f32 = 0,
-    reveal_target: f32 = 0,
-    reveal_start_ms: i64 = 0,
+    strip: Reveal = .{},
+    menu: Reveal = .{},
+    /// The menu pill's place in the strip (it never expands).
+    menu_pill: ExpandingOverlay = ExpandingOverlay.init(0, pill_margin, pill_size, pill_size, 1),
+    /// How many pills the strip shows itself, and how many are behind the menu.
+    top_slots: usize = 1,
+    menu_slots: usize = 1,
     tray_hovered: bool = false,
     strip_hovered: bool = false,
+    menu_hovered: bool = false,
+    menu_band_hovered: bool = false,
     first_frame: FirstFrameGuard = .{},
 
     pub fn create(
@@ -48,6 +83,7 @@ pub const PillGroupComponent = struct {
         recent_folders: *RecentFoldersOverlayComponent,
         worktree: *WorktreeOverlayComponent,
         hidden_indicator: *HiddenIndicatorComponent,
+        voice: *VoicePillComponent,
     ) !UiComponent {
         const comp = try allocator.create(PillGroupComponent);
         comp.* = .{
@@ -56,12 +92,13 @@ pub const PillGroupComponent = struct {
             .recent_folders = recent_folders,
             .worktree = worktree,
             .hidden_indicator = hidden_indicator,
+            .voice = voice,
         };
-
+        // Above the pills behind the menu, which slide out from under it.
         return UiComponent{
             .ptr = comp,
             .vtable = &vtable,
-            .z_index = 999,
+            .z_index = 1001,
         };
     }
 
@@ -96,25 +133,37 @@ pub const PillGroupComponent = struct {
         return .{ .at = @divFloor(w - side * 2 - gap, 2), .side = side, .gap = gap };
     }
 
-    /// The band the revealed pills live in; leaving it slides them away.
-    fn stripRect(host: *const types.UiHost) geom.Rect {
-        const w = dpi.scale(max_slots * (pill_size + pill_margin) + pill_margin, host.ui_scale);
+    /// The band `slots` pills from the right edge live in.
+    fn bandRect(host: *const types.UiHost, slots: usize) geom.Rect {
+        const n: c_int = @intCast(@max(slots, 1));
+        const w = dpi.scale(2 * pill_margin + n * pill_size + (n - 1) * pill_gap, host.ui_scale);
         const h = dpi.scale(pill_size + 2 * pill_margin, host.ui_scale);
         return .{ .x = host.window_w - w, .y = 0, .w = w, .h = h };
     }
 
-    fn reveal(self: *const PillGroupComponent, now: i64) f32 {
-        const elapsed = @as(f32, @floatFromInt(now - self.reveal_start_ms));
-        const t = @min(1.0, elapsed / @as(f32, @floatFromInt(reveal_duration_ms)));
-        return self.reveal_from + (self.reveal_target - self.reveal_from) * easing.easeInOutCubic(t);
+    /// The band the revealed pills live in; leaving it slides them away.
+    fn stripRect(self: *const PillGroupComponent, host: *const types.UiHost) geom.Rect {
+        return bandRect(host, self.top_slots + if (self.menu.target > 0) self.menu_slots else 0);
     }
 
-    fn setRevealTarget(self: *PillGroupComponent, target: f32, now: i64) void {
-        if (self.reveal_target == target) return;
-        self.reveal_from = self.reveal(now);
-        self.reveal_target = target;
-        self.reveal_start_ms = now;
-        self.first_frame.markTransition();
+    fn menuRect(self: *const PillGroupComponent, host: *const types.UiHost) geom.Rect {
+        return self.menu_pill.rect(host.now_ms, host.window_w, host.window_h, host.ui_scale);
+    }
+
+    /// The menu pill and the pills behind it; leaving it slides them back.
+    fn menuBandRect(self: *const PillGroupComponent, host: *const types.UiHost) geom.Rect {
+        var band = bandRect(host, self.top_slots + self.menu_slots);
+        const menu = self.menuRect(host);
+        band.w = menu.x + menu.w + dpi.scale(@divFloor(pill_gap, 2), host.ui_scale) - band.x;
+        return band;
+    }
+
+    fn setStrip(self: *PillGroupComponent, target: f32, now: i64) void {
+        if (self.strip.set(target, now)) self.first_frame.markTransition();
+    }
+
+    fn setMenu(self: *PillGroupComponent, target: f32, now: i64) void {
+        if (self.menu.set(target, now)) self.first_frame.markTransition();
     }
 
     fn anyOverlayOpen(self: *const PillGroupComponent) bool {
@@ -130,21 +179,30 @@ pub const PillGroupComponent = struct {
                 const mx: c_int = @intFromFloat(event.motion.x);
                 const my: c_int = @intFromFloat(event.motion.y);
                 self.tray_hovered = geom.containsPoint(trayHitRect(host), mx, my);
-                self.strip_hovered = geom.containsPoint(stripRect(host), mx, my);
-                if (self.tray_hovered or (self.reveal_target > 0 and self.strip_hovered)) self.setRevealTarget(1, host.now_ms);
+                self.strip_hovered = geom.containsPoint(self.stripRect(host), mx, my);
+                self.menu_hovered = self.strip.target > 0 and geom.containsPoint(self.menuRect(host), mx, my);
+                self.menu_band_hovered = geom.containsPoint(self.menuBandRect(host), mx, my);
+                if (self.tray_hovered or (self.strip.target > 0 and self.strip_hovered)) self.setStrip(1, host.now_ms);
+                if (self.menu_hovered) self.setMenu(1, host.now_ms);
                 return false;
             },
             c.SDL_EVENT_MOUSE_BUTTON_DOWN => {
                 const mx: c_int = @intFromFloat(event.button.x);
                 const my: c_int = @intFromFloat(event.button.y);
-                if (geom.containsPoint(trayHitRect(host), mx, my)) {
-                    self.setRevealTarget(1, host.now_ms);
+                if (self.strip.target == 0 and geom.containsPoint(trayHitRect(host), mx, my)) {
+                    self.setStrip(1, host.now_ms);
+                    return true;
+                }
+                if (self.strip.target > 0 and geom.containsPoint(self.menuRect(host), mx, my)) {
+                    self.setMenu(1, host.now_ms);
                     return true;
                 }
             },
             c.SDL_EVENT_WINDOW_MOUSE_LEAVE => {
                 self.tray_hovered = false;
                 self.strip_hovered = false;
+                self.menu_hovered = false;
+                self.menu_band_hovered = false;
             },
             else => {},
         }
@@ -153,17 +211,25 @@ pub const PillGroupComponent = struct {
 
     fn hitTest(self_ptr: *anyopaque, host: *const types.UiHost, x: c_int, y: c_int) bool {
         const self: *PillGroupComponent = @ptrCast(@alignCast(self_ptr));
-        return self.reveal_target == 0 and geom.containsPoint(trayHitRect(host), x, y);
+        if (self.strip.target == 0) return geom.containsPoint(trayHitRect(host), x, y);
+        return geom.containsPoint(self.menuRect(host), x, y);
     }
 
     /// Pack the visible pills into consecutive slots (slot 0 = rightmost) so a
-    /// hidden pill never leaves a gap. Each pill is conditionally shown — recent
-    /// folders only with history, worktree only on-git, the hidden indicator only
-    /// when something is hidden — and help is always present. Order right→left:
-    /// help, recent folders, worktree, hidden indicator.
+    /// hidden pill never leaves a gap: the voice pill (only when voice is
+    /// installed) and the menu pill, then behind the menu help (always),
+    /// recent folders (with history), worktree (on git) and the hidden
+    /// indicator (when something is hidden).
     fn assignSlots(self: *PillGroupComponent, host: *const types.UiHost) void {
         var slot: usize = 0;
-        self.help.overlay.slot = slot; // always visible
+        if (host.voice_on != null) {
+            self.voice.overlay.slot = slot;
+            slot += 1;
+        }
+        self.menu_pill.slot = slot;
+        slot += 1;
+        self.top_slots = slot;
+        self.help.overlay.slot = slot;
         slot += 1;
         if (self.recent_folders.all_folders.items.len > 0) {
             self.recent_folders.overlay.slot = slot;
@@ -177,6 +243,7 @@ pub const PillGroupComponent = struct {
             self.hidden_indicator.overlay.slot = slot;
             slot += 1;
         }
+        self.menu_slots = slot - self.top_slots;
     }
 
     fn update(self_ptr: *anyopaque, host: *const types.UiHost, _: *types.UiActionQueue) void {
@@ -223,14 +290,47 @@ pub const PillGroupComponent = struct {
         self.last_recent_folders_state = recent_folders_state;
         self.last_worktree_state = worktree_state;
 
-        // Slide the strip away once the pointer has left it and nothing is open.
-        // Hover comes from motion events: the per-frame host carries no pointer.
-        if (!self.anyOverlayOpen() and !self.tray_hovered and !self.strip_hovered) {
-            self.setRevealTarget(0, host.now_ms);
-        } else if (self.anyOverlayOpen()) {
-            self.setRevealTarget(1, host.now_ms);
+        // Slide the strip, and the pills behind the menu, away once the pointer
+        // has left them and nothing is open. Hover comes from motion events:
+        // the per-frame host carries no pointer.
+        if (self.anyOverlayOpen()) {
+            self.setStrip(1, host.now_ms);
+            self.setMenu(1, host.now_ms);
+        } else {
+            if (!self.tray_hovered and !self.strip_hovered) self.setStrip(0, host.now_ms);
+            if (!self.menu_band_hovered) self.setMenu(0, host.now_ms);
         }
-        expanding_overlay.reveal = self.reveal(host.now_ms);
+        if (self.strip.target == 0) self.setMenu(0, host.now_ms);
+        // Per window: each window's pills slide on their own.
+        const strip = self.strip.at(host.now_ms);
+        const behind_menu = strip * self.menu.at(host.now_ms);
+        self.voice.overlay.shown = strip;
+        self.menu_pill.shown = strip;
+        self.help.overlay.shown = behind_menu;
+        self.recent_folders.overlay.shown = behind_menu;
+        self.worktree.overlay.shown = behind_menu;
+        self.hidden_indicator.overlay.shown = behind_menu;
+    }
+
+    /// The menu pill: drawn as the other pills are, tinted while the pills
+    /// behind it are out.
+    fn renderMenuPill(self: *const PillGroupComponent, host: *const types.UiHost, renderer: *c.SDL_Renderer) void {
+        const rect = self.menuRect(host);
+        if (rect.x >= host.window_w) return;
+        const theme = host.theme;
+        const radius: c_int = 8;
+        const fill = theme.surface(2);
+        _ = c.SDL_SetRenderDrawColor(renderer, fill.r, fill.g, fill.b, 245);
+        primitives.fillRoundedRect(renderer, rect, radius);
+        if (self.menu_hovered or self.menu.target > 0) {
+            const tint = theme.hoverOverlay();
+            _ = c.SDL_SetRenderDrawColor(renderer, tint.r, tint.g, tint.b, tint.a);
+            primitives.fillRoundedRect(renderer, rect, radius);
+        }
+        _ = c.SDL_SetRenderDrawColor(renderer, theme.accent.r, theme.accent.g, theme.accent.b, 255);
+        primitives.drawRoundedBorder(renderer, rect, radius);
+        const inset = @divFloor(rect.w, 5);
+        icons.menu(renderer, .{ .x = rect.x + inset, .y = rect.y + inset, .w = rect.w - 2 * inset, .h = rect.h - 2 * inset }, theme.foreground);
     }
 
     /// Cadre Dispatch's toolbar icon, the app icon cut down to a glyph: a
@@ -240,7 +340,9 @@ pub const PillGroupComponent = struct {
     fn render(self_ptr: *anyopaque, host: *const types.UiHost, renderer: *c.SDL_Renderer, _: *types.UiAssets) void {
         const self: *PillGroupComponent = @ptrCast(@alignCast(self_ptr));
         defer self.first_frame.markDrawn();
-        const alpha_f = 1.0 - self.reveal(host.now_ms);
+        _ = c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND);
+        self.renderMenuPill(host, renderer);
+        const alpha_f = 1.0 - self.strip.at(host.now_ms);
         if (alpha_f <= 0.01) return;
         const alpha: u8 = @intFromFloat(alpha_f * 255.0);
         const r = trayRect(host);
@@ -274,7 +376,7 @@ pub const PillGroupComponent = struct {
 
     fn wantsFrame(self_ptr: *anyopaque, host: *const types.UiHost) bool {
         const self: *PillGroupComponent = @ptrCast(@alignCast(self_ptr));
-        const animating = self.reveal(host.now_ms) != self.reveal_target;
+        const animating = self.strip.at(host.now_ms) != self.strip.target or self.menu.at(host.now_ms) != self.menu.target;
         return animating or self.first_frame.wantsFrame();
     }
 
@@ -304,7 +406,7 @@ test "the tray icon's panes are centred at every scale" {
 }
 
 test "the gap between the tray icon and the window's corner counts as the tray" {
-    const theme = @import("../../colors.zig").Theme.default();
+    const theme = colors.Theme.default();
     const host = types.UiHost{
         .now_ms = 0,
         .window_w = 1200,
@@ -335,13 +437,13 @@ test "the gap between the tray icon and the window's corner counts as the tray" 
 }
 
 test "pill strip stays revealed after the pointer leaves the tray for a pill" {
-    const colors = @import("../../colors.zig");
     const alloc = std.testing.allocator;
     var help = HelpOverlayComponent{ .allocator = alloc };
     var recent = RecentFoldersOverlayComponent{ .allocator = alloc };
     var worktree = WorktreeOverlayComponent{ .allocator = alloc };
     var hidden = HiddenIndicatorComponent{ .allocator = alloc, .switcher = undefined };
-    var group = PillGroupComponent{ .allocator = alloc, .help = &help, .recent_folders = &recent, .worktree = &worktree, .hidden_indicator = &hidden };
+    var voice = VoicePillComponent{ .allocator = alloc };
+    var group = PillGroupComponent{ .allocator = alloc, .help = &help, .recent_folders = &recent, .worktree = &worktree, .hidden_indicator = &hidden, .voice = &voice };
     var queue = types.UiActionQueue.init(alloc);
     defer queue.deinit();
     const theme = colors.Theme.default();
@@ -377,12 +479,84 @@ test "pill strip stays revealed after the pointer leaves the tray for a pill" {
     _ = PillGroupComponent.handleEvent(&group, &host, &ev, &queue);
     host.now_ms = 1000;
     PillGroupComponent.update(&group, &host, &queue);
-    try std.testing.expectEqual(@as(f32, 1), group.reveal_target);
+    try std.testing.expectEqual(@as(f32, 1), group.strip.target);
 
     // Leaving the strip slides it away.
     ev.motion.x = 10;
     ev.motion.y = 400;
     _ = PillGroupComponent.handleEvent(&group, &host, &ev, &queue);
     PillGroupComponent.update(&group, &host, &queue);
-    try std.testing.expectEqual(@as(f32, 0), group.reveal_target);
+    try std.testing.expectEqual(@as(f32, 0), group.strip.target);
+}
+
+test "the menu pill slides out the pills behind it until the pointer leaves them" {
+    const alloc = std.testing.allocator;
+    var help = HelpOverlayComponent{ .allocator = alloc };
+    var recent = RecentFoldersOverlayComponent{ .allocator = alloc };
+    var worktree = WorktreeOverlayComponent{ .allocator = alloc };
+    var hidden = HiddenIndicatorComponent{ .allocator = alloc, .switcher = undefined };
+    var voice = VoicePillComponent{ .allocator = alloc };
+    var group = PillGroupComponent{ .allocator = alloc, .help = &help, .recent_folders = &recent, .worktree = &worktree, .hidden_indicator = &hidden, .voice = &voice };
+    var queue = types.UiActionQueue.init(alloc);
+    defer queue.deinit();
+    const theme = colors.Theme.default();
+    var host = types.UiHost{
+        .now_ms = 0,
+        .window_w = 1200,
+        .window_h = 800,
+        .ui_scale = 1.0,
+        .grid_cols = 1,
+        .grid_rows = 1,
+        .cell_w = 0,
+        .cell_h = 0,
+        .term_cols = 80,
+        .term_rows = 24,
+        .view_mode = .Grid,
+        .focused_session = 0,
+        .focused_cwd = null,
+        .focused_has_foreground_process = false,
+        .sessions = &.{},
+        .theme = &theme,
+        .voice_on = true,
+    };
+    var ev = std.mem.zeroes(c.SDL_Event);
+    ev.motion.type = c.SDL_EVENT_MOUSE_MOTION;
+    const move = struct {
+        fn to(g: *PillGroupComponent, h: *types.UiHost, e: *c.SDL_Event, q: *types.UiActionQueue, r: geom.Rect) void {
+            e.motion.x = @floatFromInt(r.x + @divFloor(r.w, 2));
+            e.motion.y = @floatFromInt(r.y + @divFloor(r.h, 2));
+            _ = PillGroupComponent.handleEvent(g, h, e, q);
+            PillGroupComponent.update(g, h, q);
+            h.now_ms += 1000; // let the slide finish
+            PillGroupComponent.update(g, h, q);
+        }
+    }.to;
+
+    // The tray brings the voice and menu pills; the rest stay behind the menu.
+    move(&group, &host, &ev, &queue, PillGroupComponent.trayRect(&host));
+    try std.testing.expectEqual(@as(f32, 1), group.strip.target);
+    try std.testing.expectEqual(@as(f32, 0), group.menu.target);
+    try std.testing.expect(help.overlay.rect(host.now_ms, host.window_w, host.window_h, 1.0).x >= host.window_w);
+
+    // The menu pill brings them out, left of it.
+    const menu = group.menuRect(&host);
+    move(&group, &host, &ev, &queue, menu);
+    try std.testing.expectEqual(@as(f32, 1), group.menu.target);
+    try std.testing.expect(help.overlay.rect(host.now_ms, host.window_w, host.window_h, 1.0).x + pill_size <= menu.x);
+
+    // Another window's pill group, not hovered, leaves these pills alone.
+    var help2 = HelpOverlayComponent{ .allocator = alloc };
+    var recent2 = RecentFoldersOverlayComponent{ .allocator = alloc };
+    var worktree2 = WorktreeOverlayComponent{ .allocator = alloc };
+    var hidden2 = HiddenIndicatorComponent{ .allocator = alloc, .switcher = undefined };
+    var voice2 = VoicePillComponent{ .allocator = alloc };
+    var group2 = PillGroupComponent{ .allocator = alloc, .help = &help2, .recent_folders = &recent2, .worktree = &worktree2, .hidden_indicator = &hidden2, .voice = &voice2 };
+    PillGroupComponent.update(&group2, &host, &queue);
+    try std.testing.expect(voice2.overlay.rect(host.now_ms, host.window_w, host.window_h, 1.0).x >= host.window_w);
+    try std.testing.expect(voice.overlay.rect(host.now_ms, host.window_w, host.window_h, 1.0).x < host.window_w);
+
+    // Onto the voice pill: still the strip, but out of the menu's band.
+    move(&group, &host, &ev, &queue, voice.overlay.rect(host.now_ms, host.window_w, host.window_h, 1.0));
+    try std.testing.expectEqual(@as(f32, 1), group.strip.target);
+    try std.testing.expectEqual(@as(f32, 0), group.menu.target);
 }

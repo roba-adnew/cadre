@@ -11,6 +11,7 @@ const fs = std.fs;
 const cwd_mod = if (builtin.os.tag == .macos) @import("../cwd.zig") else struct {};
 const vt_stream = @import("../vt_stream.zig");
 const osc_title = @import("osc_title.zig");
+const voice_switch = @import("../voice_switch.zig");
 const mac = if (builtin.os.tag == .macos)
     @cImport({
         @cInclude("sys/types.h");
@@ -171,6 +172,9 @@ pub const SessionState = struct {
     /// pane attached to a background session (`claude attach`) never sets one.
     /// Refreshed for the focused session only (runtime's ForegroundProcessCache).
     claude_fg_live: bool = false,
+    /// This terminal's own voice switch is off (`voice_switch.isMuted`),
+    /// as of the runtime's last look.
+    voice_muted: bool = false,
     /// Agent type detected at quit time (macOS only). Set transiently before persistence save.
     agent_kind: ?AgentKind = null,
     /// Agent session UUID extracted from terminal output at quit time. Owned; freed in deinit.
@@ -395,6 +399,11 @@ pub const SessionState = struct {
         if (self.tmux_backed and self.spawned) {
             tmux.killSession(allocator, self.persist_index);
         }
+        // A later terminal can get this persist_index: it must not start muted.
+        if (self.spawned) {
+            if (std.posix.getenv("HOME")) |home| voice_switch.setMuted(home, self.persist_index, false);
+        }
+        self.voice_muted = false;
         self.teardown(allocator, .defer_if_active);
     }
 
