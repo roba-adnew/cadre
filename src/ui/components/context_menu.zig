@@ -1,8 +1,9 @@
 //! Right-click context menu listing the window/terminal shortcuts.
 //!
-//! Every item except Paste is executed by pushing the equivalent Cmd key
-//! event back into SDL's queue (tagged with this window's id), so the
-//! existing shortcut handlers run unchanged and nothing is duplicated here.
+//! Every item except Paste and Move to Main Window is executed by pushing the
+//! equivalent Cmd key event back into SDL's queue (tagged with this window's
+//! id), so the existing shortcut handlers run unchanged and nothing is
+//! duplicated here.
 const std = @import("std");
 const c = @import("../../c.zig");
 const types = @import("../types.zig");
@@ -19,17 +20,22 @@ const log = std.log.scoped(.context_menu);
 pub const Item = struct {
     label: []const u8,
     shortcut: []const u8,
-    /// SDLK code pushed as Cmd(+Shift)+key; null for the Paste action.
+    /// SDLK code pushed as Cmd(+Shift)+key; null for the UiAction items.
     key: ?u32,
     shift: bool = false,
     separator_before: bool = false,
+    /// Listed only outside the main window; moves the pane there.
+    to_main: bool = false,
+    /// Listed only when the window has another terminal to keep.
+    needs_two: bool = false,
 };
 
 pub const items = [_]Item{
     .{ .label = "Paste", .shortcut = "⌘V", .key = null },
     .{ .label = "New Terminal", .shortcut = "⌘N", .key = c.SDLK_N, .separator_before = true },
     .{ .label = "New Window", .shortcut = "⌘⇧N", .key = c.SDLK_N, .shift = true },
-    .{ .label = "Move to Separate Window", .shortcut = "⌘⇧P", .key = c.SDLK_P, .shift = true },
+    .{ .label = "Move to Main Window", .shortcut = "", .key = null, .to_main = true },
+    .{ .label = "Move to Separate Window", .shortcut = "⌘⇧P", .key = c.SDLK_P, .shift = true, .needs_two = true },
     .{ .label = "Hide Terminal", .shortcut = "⌘J", .key = c.SDLK_J },
     .{ .label = "Close Terminal", .shortcut = "⌘W", .key = c.SDLK_W },
     .{ .label = "Close Window", .shortcut = "⌘⇧W", .key = c.SDLK_W, .shift = true },
@@ -50,31 +56,46 @@ const gap_points: c_int = 28;
 const radius_points: c_int = 8;
 const min_width_points: c_int = 220;
 
+pub const Shown = [items.len]bool;
+
+/// The items a window's menu lists. `main_window` is the main window's index,
+/// null when this window is the main one.
+pub fn shownItems(main_window: ?usize, visible_terminals: usize) Shown {
+    var shown: Shown = undefined;
+    for (items, 0..) |item, i| {
+        shown[i] = (!item.to_main or main_window != null) and (!item.needs_two or visible_terminals > 1);
+    }
+    return shown;
+}
+
 /// Pure geometry of an open menu, in render pixels.
 pub const Layout = struct {
     rect: geom.Rect,
     row_h: c_int,
     sep_h: c_int,
     pad_y: c_int,
+    shown: Shown,
 
-    pub fn compute(anchor_x: c_int, anchor_y: c_int, window_w: c_int, window_h: c_int, ui_scale: f32, content_w: c_int) Layout {
+    pub fn compute(anchor_x: c_int, anchor_y: c_int, window_w: c_int, window_h: c_int, ui_scale: f32, content_w: c_int, shown: Shown) Layout {
         const row_h = dpi.scale(row_height_points, ui_scale);
         const sep_h = dpi.scale(separator_height_points, ui_scale);
         const pad_y = dpi.scale(pad_y_points, ui_scale);
         const w = @max(dpi.scale(min_width_points, ui_scale), content_w + dpi.scale(pad_x_points, ui_scale) * 2);
         var h = pad_y * 2;
-        for (items) |item| {
+        for (items, shown) |item, on| {
+            if (!on) continue;
             if (item.separator_before) h += sep_h;
             h += row_h;
         }
         const origin = clampOrigin(anchor_x, anchor_y, w, h, window_w, window_h);
-        return .{ .rect = .{ .x = origin.x, .y = origin.y, .w = w, .h = h }, .row_h = row_h, .sep_h = sep_h, .pad_y = pad_y };
+        return .{ .rect = .{ .x = origin.x, .y = origin.y, .w = w, .h = h }, .row_h = row_h, .sep_h = sep_h, .pad_y = pad_y, .shown = shown };
     }
 
-    /// Row rectangle for item `idx` (separators are skipped, not rows).
+    /// Row rectangle for shown item `idx` (separators are skipped, not rows).
     pub fn rowRect(self: Layout, idx: usize) geom.Rect {
         var y = self.rect.y + self.pad_y;
         for (items, 0..) |item, i| {
+            if (!self.shown[i]) continue;
             if (item.separator_before) y += self.sep_h;
             if (i == idx) break;
             y += self.row_h;
@@ -86,7 +107,7 @@ pub const Layout = struct {
     pub fn rowAt(self: Layout, x: c_int, y: c_int) ?usize {
         if (!geom.containsPoint(self.rect, x, y)) return null;
         for (items, 0..) |_, i| {
-            if (geom.containsPoint(self.rowRect(i), x, y)) return i;
+            if (self.shown[i] and geom.containsPoint(self.rowRect(i), x, y)) return i;
         }
         return null;
     }
@@ -126,6 +147,10 @@ pub const ContextMenuComponent = struct {
     anchor_y: c_int = 0,
     hover: ?usize = null,
     first_frame: FirstFrameGuard = .{},
+    /// Set by the app every frame: the main window's index, null when this
+    /// window is the main one.
+    main_window: ?usize = null,
+    shown: Shown = shownItems(null, 0),
 
     labels: [items.len]TextTex = [_]TextTex{.{}} ** items.len,
     shortcuts: [items.len]TextTex = [_]TextTex{.{}} ** items.len,
@@ -146,10 +171,15 @@ pub const ContextMenuComponent = struct {
     }
 
     fn layout(self: *const ContextMenuComponent, host: *const types.UiHost) Layout {
-        return Layout.compute(self.anchor_x, self.anchor_y, host.window_w, host.window_h, host.ui_scale, self.content_w);
+        return Layout.compute(self.anchor_x, self.anchor_y, host.window_w, host.window_h, host.ui_scale, self.content_w, self.shown);
     }
 
-    fn openAt(self: *ContextMenuComponent, x: c_int, y: c_int) void {
+    fn openAt(self: *ContextMenuComponent, host: *const types.UiHost, x: c_int, y: c_int) void {
+        var visible: usize = 0;
+        for (host.sessions) |info| {
+            if (info.spawned and !info.hidden) visible += 1;
+        }
+        self.shown = shownItems(self.main_window, visible);
         self.open = true;
         self.anchor_x = x;
         self.anchor_y = y;
@@ -180,8 +210,15 @@ pub const ContextMenuComponent = struct {
         };
     }
 
-    fn execute(self: *ContextMenuComponent, idx: usize, actions: *types.UiActionQueue) void {
+    fn execute(self: *ContextMenuComponent, host: *const types.UiHost, idx: usize, actions: *types.UiActionQueue) void {
         const item = items[idx];
+        if (item.to_main) {
+            const main = self.main_window orelse return;
+            actions.append(.{ .MoveSessionToWindow = .{ .idx = host.focused_session, .window_index = main } }) catch |err| {
+                log.warn("failed to queue move to main window: {}", .{err});
+            };
+            return;
+        }
         if (keyEventFor(item, self.window_id)) |event| {
             var ev = event;
             if (!c.SDL_PushEvent(&ev)) {
@@ -202,14 +239,14 @@ pub const ContextMenuComponent = struct {
                 const y: c_int = @intFromFloat(event.button.y);
                 if (self.open) {
                     if (event.button.button == c.SDL_BUTTON_LEFT) {
-                        if (self.layout(host).rowAt(x, y)) |idx| self.execute(idx, actions);
+                        if (self.layout(host).rowAt(x, y)) |idx| self.execute(host, idx, actions);
                     }
                     self.close();
                     return true;
                 }
                 if (event.button.button == c.SDL_BUTTON_RIGHT) {
                     selectPaneUnder(host, x, y, actions);
-                    self.openAt(x, y);
+                    self.openAt(host, x, y);
                     return true;
                 }
                 return false;
@@ -284,6 +321,7 @@ pub const ContextMenuComponent = struct {
         primitives.drawThickBorder(renderer, lay.rect, 1, radius, pal.border);
 
         for (items, 0..) |item, i| {
+            if (!lay.shown[i]) continue;
             const row = lay.rowRect(i);
             if (item.separator_before) {
                 const sep_y = row.y - @divFloor(lay.sep_h, 2);
@@ -327,6 +365,7 @@ pub const ContextMenuComponent = struct {
     }
 
     fn renderText(renderer: *c.SDL_Renderer, font: *c.TTF_Font, text: []const u8, color: c.SDL_Color) !TextTex {
+        if (text.len == 0) return .{};
         var buf: [64]u8 = undefined;
         if (text.len >= buf.len) return error.TextTooLong;
         @memcpy(buf[0..text.len], text);
@@ -375,7 +414,7 @@ test "clampOrigin keeps the panel inside the window" {
 }
 
 test "Layout.rowAt maps points to items and skips separators" {
-    const lay = Layout.compute(10, 10, 2000, 2000, 1.0, 100);
+    const lay = Layout.compute(10, 10, 2000, 2000, 1.0, 100, [_]bool{true} ** items.len);
     const first = lay.rowRect(0);
     try std.testing.expectEqual(@as(?usize, 0), lay.rowAt(first.x + 5, first.y + 5));
     // The pixel row just above item 1 lies in its separator: no item.
@@ -395,7 +434,28 @@ test "keyEventFor builds the Cmd(+Shift) key press for the window" {
     try std.testing.expectEqual(@as(u32, c.SDLK_N), new_window.key.key);
     try std.testing.expect((new_window.key.mod & c.SDL_KMOD_GUI) != 0);
     try std.testing.expect((new_window.key.mod & c.SDL_KMOD_SHIFT) != 0);
-    const close_terminal = keyEventFor(items[5], 7) orelse return error.TestUnexpectedResult;
+    const close_terminal = keyEventFor(items[6], 7) orelse return error.TestUnexpectedResult;
     try std.testing.expect((close_terminal.key.mod & c.SDL_KMOD_SHIFT) == 0);
     try std.testing.expect(keyEventFor(items[0], 7) == null); // Paste is a UiAction, not a key
+}
+
+test "shownItems offers Move to Main only outside the main window, Separate only with a terminal to spare" {
+    const to_main = 3;
+    const separate = 4;
+    try std.testing.expect(items[to_main].to_main and items[separate].needs_two);
+    const main_grid = shownItems(null, 3);
+    try std.testing.expect(!main_grid[to_main] and main_grid[separate]);
+    const second_grid = shownItems(0, 2);
+    try std.testing.expect(second_grid[to_main] and second_grid[separate]);
+    const standalone = shownItems(0, 1);
+    try std.testing.expect(standalone[to_main] and !standalone[separate]);
+    try std.testing.expect(standalone[0]); // everything else stays
+}
+
+test "Layout skips rows that are not shown" {
+    const all = Layout.compute(0, 0, 2000, 2000, 1.0, 100, [_]bool{true} ** items.len);
+    const fewer = Layout.compute(0, 0, 2000, 2000, 1.0, 100, shownItems(null, 1));
+    try std.testing.expectEqual(all.rect.h - 2 * all.row_h, fewer.rect.h);
+    try std.testing.expectEqual(all.rowRect(3).y, fewer.rowRect(5).y); // Hide Terminal moves up two rows
+    try std.testing.expectEqual(@as(?usize, 5), fewer.rowAt(5, fewer.rowRect(5).y + 1));
 }

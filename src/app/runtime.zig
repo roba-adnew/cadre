@@ -1670,10 +1670,28 @@ const App = struct {
         if (self.windowIndexOrNull(req.src) == null or self.windowIndexOrNull(req.dst) == null) return;
         self.moveSession(req.src, req.idx, req.dst, now) catch |err| {
             log.warn("move to window failed: {}", .{err});
-            req.src.ui.showToast("Could not move terminal", now);
+            req.src.ui.showToast(if (err == error.TargetFull) "Window is full" else "Could not move terminal", now);
             return;
         };
+        if (countSpawnedSessions(req.src.sessions) == 0) self.closing_window = req.src;
         _ = c.SDL_RaiseWindow(req.dst.pw.window);
+    }
+
+    /// Tell every window's right-click menu which window is the main one: the
+    /// one with the most visible terminals, the oldest on a tie.
+    fn markMainWindow(self: *App) void {
+        var main: usize = 0;
+        var most: usize = 0;
+        for (self.windows.items, 0..) |w, i| {
+            const n = countVisibleSessions(w.sessions);
+            if (n > most) {
+                main = i;
+                most = n;
+            }
+        }
+        for (self.windows.items, 0..) |w, i| {
+            w.context_menu_component.main_window = if (i == main) null else main;
+        }
     }
 
     fn windowRect(window: *const Window) WindowRect {
@@ -5348,6 +5366,7 @@ pub fn run() !void {
         app.applyPendingMove(now);
         app.applyPendingDragOut(now);
         app.updateDropHints();
+        app.markMainWindow();
 
         var is_idle = true;
         for (app.windows.items) |window| {
