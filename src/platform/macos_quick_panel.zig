@@ -223,9 +223,39 @@ const AppKit = struct {
     var escape_closed_ms: ?i64 = null;
     var place_buf: [64]u8 = undefined;
     var place_len: usize = 0;
+    var global_block: objc.Block = undefined;
+    var local_block: objc.Block = undefined;
+
+    const ns_key_down_mask: u64 = 1 << 10; // NSEventMaskKeyDown
+    const escape_key_code: u16 = 53; // kVK_Escape
 
     fn install(on_event: hotkey.Wake) void {
         wake = on_event;
+        // Esc closes the panel wherever the keyboard is, not only in it: in
+        // another app (the global monitor, which hears keys only with the
+        // Accessibility permission) or in a Cadre window (the local one).
+        global_block = objc.Block.init(@ptrCast(&onGlobalKey));
+        local_block = objc.Block.init(@ptrCast(&onLocalKey));
+        const ns_event = cls("NSEvent");
+        const global = send(Id, ns_event, "addGlobalMonitorForEventsMatchingMask:handler:", .{ ns_key_down_mask, @as(*anyopaque, &global_block) });
+        const local = send(Id, ns_event, "addLocalMonitorForEventsMatchingMask:handler:", .{ ns_key_down_mask, @as(*anyopaque, &local_block) });
+        if (global == null or local == null) log.warn("quick entry Esc monitor not installed (global={} local={})", .{ global != null, local != null });
+    }
+
+    fn onGlobalKey(_: *objc.Block, event: Id) callconv(.c) void {
+        if (closesPanel(event)) close(.cancel);
+    }
+
+    fn onLocalKey(_: *objc.Block, event: Id) callconv(.c) Id {
+        // In the panel itself Esc is the text view's first (it may be ending
+        // an IME composition); cancelOperation: closes the panel from there.
+        if (send(Id, event, "window", .{}) == panel or !closesPanel(event)) return event;
+        close(.cancel);
+        return null;
+    }
+
+    fn closesPanel(event: Id) bool {
+        return open and send(u16, event, "keyCode", .{}) == escape_key_code;
     }
 
     fn isOpen() bool {

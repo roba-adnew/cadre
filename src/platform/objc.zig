@@ -56,6 +56,25 @@ fn msgFnType(comptime R: type, comptime args: []const type) type {
     } });
 }
 
+/// A block that captures nothing, for AppKit calls that take a handler
+/// (NSEvent monitors). The block ABI (Block_private.h): such a block can live
+/// in static storage with the "global" class and flag; copying it is a no-op.
+/// `invoke` is a C function whose first parameter is the `*Block`.
+pub const Block = extern struct {
+    isa: *anyopaque,
+    flags: c_int = 1 << 28, // BLOCK_IS_GLOBAL
+    reserved: c_int = 0,
+    invoke: *const anyopaque,
+    descriptor: *const Descriptor,
+
+    const Descriptor = extern struct { reserved: c_ulong = 0, size: c_ulong };
+    const block_descriptor = Descriptor{ .size = @sizeOf(Block) };
+
+    pub fn init(invoke: *const anyopaque) Block {
+        return .{ .isa = @extern(*anyopaque, .{ .name = "_NSConcreteGlobalBlock" }), .invoke = invoke, .descriptor = &block_descriptor };
+    }
+};
+
 extern "c" fn objc_autoreleasePoolPush() ?*anyopaque;
 extern "c" fn objc_autoreleasePoolPop(pool: ?*anyopaque) void;
 

@@ -3,7 +3,7 @@
 // Two NSEvent monitors for modifier changes feed one detector: the global one
 // while another app has the keyboard, the local one while Cadre does (or its
 // quick entry panel, macos_quick_panel.zig). The monitors' handlers are
-// blocks, built here by hand as static "global" blocks (they capture
+// blocks, built by hand as static "global" blocks (objc.Block; they capture
 // nothing), since the build has no Objective-C sources. arm64 only, like
 // ui/components/composer_view.zig.
 //
@@ -119,17 +119,7 @@ const AppKit = struct {
     const flag_option: usize = 1 << 19;
     const flag_cmd: usize = 1 << 20;
 
-    // The block ABI (Block_private.h): a block that captures nothing can live
-    // in static storage with the "global" class and flag; copying it is a no-op.
-    const Block = extern struct {
-        isa: *anyopaque,
-        flags: c_int = 1 << 28, // BLOCK_IS_GLOBAL
-        reserved: c_int = 0,
-        invoke: *const anyopaque,
-        descriptor: *const Descriptor,
-    };
-    const Descriptor = extern struct { reserved: c_ulong = 0, size: c_ulong };
-    const block_descriptor = Descriptor{ .size = @sizeOf(Block) };
+    const Block = objc.Block;
 
     var global_block: Block = undefined;
     var local_block: Block = undefined;
@@ -142,9 +132,8 @@ const AppKit = struct {
         if (installed) return;
         installed = true;
         wake = on_fire;
-        const isa: *anyopaque = @extern(*anyopaque, .{ .name = "_NSConcreteGlobalBlock" });
-        global_block = .{ .isa = isa, .invoke = @ptrCast(&onGlobal), .descriptor = &block_descriptor };
-        local_block = .{ .isa = isa, .invoke = @ptrCast(&onLocal), .descriptor = &block_descriptor };
+        global_block = Block.init(@ptrCast(&onGlobal));
+        local_block = Block.init(@ptrCast(&onLocal));
         const ns_event = cls("NSEvent");
         const global = send(Id, ns_event, "addGlobalMonitorForEventsMatchingMask:handler:", .{ ns_flags_changed_mask, @as(*anyopaque, &global_block) });
         const local = send(Id, ns_event, "addLocalMonitorForEventsMatchingMask:handler:", .{ ns_flags_changed_mask, @as(*anyopaque, &local_block) });
