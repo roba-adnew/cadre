@@ -4,6 +4,7 @@ const font_mod = @import("../font.zig");
 const colors = @import("../colors.zig");
 const font_cache = @import("../font_cache.zig");
 const geom = @import("../geom.zig");
+pub const Voice = @import("../voice_switch.zig").Voice;
 
 pub const SessionUiInfo = struct {
     dead: bool,
@@ -36,8 +37,8 @@ pub const SessionUiInfo = struct {
     /// Claude Code's input box on this pane's screen, while it shows there
     /// (looked for only where Claude is live).
     prompt_box: ?PromptBox = null,
-    /// This terminal's own voice switch is off.
-    voice_muted: bool = false,
+    /// What this terminal does with Claude's replies.
+    voice: Voice = .on,
 
     /// Spawned but pulled out of the grid — listed by the hidden-terminals switcher.
     pub fn isHidden(self: SessionUiInfo) bool {

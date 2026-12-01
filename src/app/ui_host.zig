@@ -89,7 +89,7 @@ pub fn makeUiHost(
             .claude_live = claude_live,
             .approval_pending = if (i < views.len) views[i].approval_pending else false,
             .persist_index = session.persist_index,
-            .voice_muted = session.voice_muted,
+            .voice = session.voice,
             .term_h_px = session.pty_size.ws_ypixel,
             .prompt_box = if (claude_live and session.isVisible() and !scrolled_back)
                 if (session.terminal) |*terminal| prompt_box.find(terminal) else null

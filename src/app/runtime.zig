@@ -1475,11 +1475,20 @@ const App = struct {
         if (now - self.voice_checked_ms < voice_poll_ms) return;
         self.voice_checked_ms = now;
         const home = std.posix.getenv("HOME") orelse return;
-        self.voice_on = voice_switch.isOn(home);
-        if (self.voice_on == null) return;
+        const off = !(voice_switch.isOn(home) orelse {
+            self.voice_on = null;
+            return;
+        });
+        // The pill is on while any terminal talks; with none, it shows `off`.
+        var any_on = false;
+        var any_terminal = false;
         for (self.pool.items) |session| {
-            if (session.spawned) session.voice_muted = voice_switch.isMuted(home, session.persist_index);
+            if (!session.spawned) continue;
+            session.voice = voice_switch.voiceOfTerminal(home, session.persist_index, off);
+            any_terminal = true;
+            if (session.voice == .on) any_on = true;
         }
+        self.voice_on = if (any_terminal) any_on else !off;
     }
 
     fn toggleVoice(self: *App, now: i64) void {
@@ -4751,9 +4760,12 @@ const Window = struct {
                 if (idx >= sessions.len or !sessions[idx].spawned) continue;
                 const session = sessions[idx];
                 const home = std.posix.getenv("HOME") orelse continue;
-                session.voice_muted = !session.voice_muted;
-                voice_switch.setMuted(home, session.persist_index, session.voice_muted);
-                log.info("voice readout {s} for terminal {d}", .{ if (session.voice_muted) "muted" else "unmuted", session.persist_index });
+                const on = session.voice != .on;
+                voice_switch.setTerminal(home, session.persist_index, on);
+                log.info("voice readout {s} for terminal {d}", .{ if (on) "on" else "off", session.persist_index });
+                // Look again at once: the pill can flip with this terminal.
+                app.voice_checked_ms = 0;
+                app.pollVoice(now);
             },
         };
         if (self.refreshGridReserves(&ui_update_host)) self.applyTerminalLayout();

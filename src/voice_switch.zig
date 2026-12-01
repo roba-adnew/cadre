@@ -1,9 +1,9 @@
 //! The switches for voice readout of Claude's replies. The voice daemon
-//! (~/.claude/tts/, not part of Cadre) stays quiet while the `off` file is
-//! there, and quiet for terminal N while `muted/<N>` is (N = the pane's
-//! CADRE_SESSION_ID, its `persist_index`, which Claude Code's hooks inherit).
-//! POST /stop on its port hushes what it is saying right away: all of it, or
-//! with `?session=N` only what came from terminal N.
+//! (~/.claude/tts/, not part of Cadre) decides per reply from terminal N (the
+//! pane's CADRE_SESSION_ID, its `persist_index`, which Claude Code's hooks
+//! inherit): it talks while `unmuted/<N>` is there, else stays quiet while
+//! `off` or `muted/<N>` is, else talks. POST /stop on its port hushes what it
+//! is saying right away: all of it, or with `?session=N` only terminal N.
 
 const std = @import("std");
 
@@ -12,8 +12,18 @@ const log = std.log.scoped(.voice);
 const dir_in_home = ".claude/tts";
 const stop_port: u16 = 47321;
 
+/// What a terminal does with Claude's replies: talks, is quiet because voice
+/// is off everywhere, or is quiet by its own switch.
+pub const Voice = enum { on, silenced, muted };
+
+pub fn voiceOf(off: bool, muted: bool, unmuted: bool) Voice {
+    if (unmuted) return .on;
+    if (muted) return .muted;
+    return if (off) .silenced else .on;
+}
+
 /// Null when the daemon's folder isn't there (no voice to switch), else
-/// whether voice is on.
+/// whether the `off` file is absent.
 pub fn isOn(home: []const u8) ?bool {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = pathOf(&buf, home, "") orelse return null;
@@ -21,27 +31,46 @@ pub fn isOn(home: []const u8) ?bool {
     return !exists(pathOf(&buf, home, "/off") orelse return true, "voice switch");
 }
 
-/// Turn voice on (remove the `off` file) or off (create it, then tell the
-/// daemon to stop talking).
+/// Every terminal talks (remove `off` and every `muted/*`), or none does
+/// (create `off`, remove every `unmuted/*`, then tell the daemon to stop).
 pub fn set(home: []const u8, on: bool) void {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = pathOf(&buf, home, "/off") orelse return;
-    if (on) return remove(path);
-    if (create(path)) stopSpeech(null);
+    if (on) {
+        remove(path);
+        return clear(home, "/muted");
+    }
+    if (!create(path)) return;
+    clear(home, "/unmuted");
+    stopSpeech(null);
 }
 
-/// Terminal `n`'s own switch is off.
-pub fn isMuted(home: []const u8, n: usize) bool {
+pub fn voiceOfTerminal(home: []const u8, n: usize, off: bool) Voice {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    return exists(mutedPath(&buf, home, n) orelse return false, "terminal voice switch");
+    const muted = exists(terminalPath(&buf, home, "muted", n) orelse return .on, "terminal voice switch");
+    const unmuted = exists(terminalPath(&buf, home, "unmuted", n) orelse return .on, "terminal voice switch");
+    return voiceOf(off, muted, unmuted);
 }
 
-/// Mute terminal `n` (and stop what it is saying), or let it talk again.
-pub fn setMuted(home: []const u8, n: usize, muted: bool) void {
+/// Let terminal `n` talk, even while voice is off everywhere, or hush it
+/// (and stop what it is saying).
+pub fn setTerminal(home: []const u8, n: usize, on: bool) void {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = mutedPath(&buf, home, n) orelse return;
-    if (!muted) return remove(path);
-    if (create(path)) stopSpeech(n);
+    if (on) {
+        remove(terminalPath(&buf, home, "muted", n) orelse return);
+        if (isOn(home) == false) _ = create(terminalPath(&buf, home, "unmuted", n) orelse return);
+        return;
+    }
+    remove(terminalPath(&buf, home, "unmuted", n) orelse return);
+    if (create(terminalPath(&buf, home, "muted", n) orelse return)) stopSpeech(n);
+}
+
+/// Terminal `n` closed: a later terminal can get `n`, and must start out
+/// following the global switch.
+pub fn forget(home: []const u8, n: usize) void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    remove(terminalPath(&buf, home, "muted", n) orelse return);
+    remove(terminalPath(&buf, home, "unmuted", n) orelse return);
 }
 
 fn pathOf(buf: []u8, home: []const u8, rest: []const u8) ?[]const u8 {
@@ -51,9 +80,9 @@ fn pathOf(buf: []u8, home: []const u8, rest: []const u8) ?[]const u8 {
     };
 }
 
-fn mutedPath(buf: []u8, home: []const u8, n: usize) ?[]const u8 {
+fn terminalPath(buf: []u8, home: []const u8, folder: []const u8, n: usize) ?[]const u8 {
     var name: [32]u8 = undefined;
-    const rest = std.fmt.bufPrint(&name, "/muted/{d}", .{n}) catch |err| {
+    const rest = std.fmt.bufPrint(&name, "/{s}/{d}", .{ folder, n }) catch |err| {
         log.warn("terminal voice switch name doesn't fit: {}", .{err});
         return null;
     };
@@ -70,7 +99,16 @@ fn exists(path: []const u8, what: []const u8) bool {
 
 fn remove(path: []const u8) void {
     std.fs.deleteFileAbsolute(path) catch |err| {
-        if (err != error.FileNotFound) log.warn("failed to turn voice on: {}", .{err});
+        if (err != error.FileNotFound) log.warn("failed to remove voice switch {s}: {}", .{ path, err });
+    };
+}
+
+/// Remove every terminal's file in `folder` (the folder goes with them).
+fn clear(home: []const u8, folder: []const u8) void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = pathOf(&buf, home, folder) orelse return;
+    std.fs.deleteTreeAbsolute(path) catch |err| {
+        log.warn("failed to clear voice switches in {s}: {}", .{ path, err });
     };
 }
 
@@ -139,20 +177,40 @@ test "the off file switches voice off, and no folder means no switch" {
     try std.testing.expectEqual(@as(?bool, true), isOn(home));
 }
 
-test "a terminal is muted while its file is in muted/" {
+test "unmuted/<N> talks through off; muted/<N> or off hushes; else it talks" {
+    try std.testing.expectEqual(Voice.on, voiceOf(false, false, false));
+    try std.testing.expectEqual(Voice.silenced, voiceOf(true, false, false));
+    try std.testing.expectEqual(Voice.muted, voiceOf(false, true, false));
+    try std.testing.expectEqual(Voice.muted, voiceOf(true, true, false));
+    try std.testing.expectEqual(Voice.on, voiceOf(true, false, true));
+}
+
+test "switching a terminal on while voice is off everywhere lets it talk" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const home = try tmp.dir.realpath(".", &buf);
 
-    try std.testing.expect(!isMuted(home, 7));
-    // Muting creates the file (here directly: setMuted would also ping the real daemon).
+    // Hushing creates the files here directly: the functions would also ping the real daemon.
     try tmp.dir.makePath(dir_in_home ++ "/muted");
     try tmp.dir.writeFile(.{ .sub_path = dir_in_home ++ "/muted/7", .data = "" });
-    try std.testing.expect(isMuted(home, 7));
-    try std.testing.expect(!isMuted(home, 17));
-    setMuted(home, 7, false);
-    try std.testing.expect(!isMuted(home, 7));
+    try std.testing.expectEqual(Voice.muted, voiceOfTerminal(home, 7, false));
+    try std.testing.expectEqual(Voice.on, voiceOfTerminal(home, 17, false));
+    setTerminal(home, 7, true); // voice on everywhere: dropping the mute is enough
+    try std.testing.expectEqual(Voice.on, voiceOfTerminal(home, 7, false));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(dir_in_home ++ "/unmuted/7", .{}));
+
+    try tmp.dir.writeFile(.{ .sub_path = dir_in_home ++ "/off", .data = "" });
+    try tmp.dir.writeFile(.{ .sub_path = dir_in_home ++ "/muted/3", .data = "" });
+    try std.testing.expectEqual(Voice.silenced, voiceOfTerminal(home, 7, true));
+    setTerminal(home, 7, true); // voice off everywhere: it needs unmuted/7
+    try std.testing.expectEqual(Voice.on, voiceOfTerminal(home, 7, true));
+
+    set(home, true); // everyone talks: off and every muted/* go
+    try std.testing.expectEqual(@as(?bool, true), isOn(home));
+    try std.testing.expectEqual(Voice.on, voiceOfTerminal(home, 3, false));
+    forget(home, 7);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(dir_in_home ++ "/unmuted/7", .{}));
 }
 
 test "the stop request names the terminal only when muting one" {

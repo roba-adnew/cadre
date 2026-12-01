@@ -514,7 +514,7 @@ pub const ComposerComponent = struct {
     const Slide = struct { from: f32, to: f32, start_ms: i64 };
     /// The terminal's voice switch: talking, quiet because voice is off
     /// everywhere (the voice pill), or muted on its own.
-    const Mic = enum { on, silenced, muted };
+    const Mic = types.Voice;
 
     const StyleKey = struct { on_prompt: bool, padded: bool, font: types.TermFont, window_h: c_int, font_generation: u64 };
 
@@ -950,9 +950,8 @@ pub const ComposerComponent = struct {
     }
 
     fn micLook(host: *const types.UiHost) ?Mic {
-        const everywhere = host.voice_on orelse return null;
-        if (host.focused_session < host.sessions.len and host.sessions[host.focused_session].voice_muted) return .muted;
-        return if (everywhere) .on else .silenced;
+        if (host.voice_on == null or host.focused_session >= host.sessions.len) return null;
+        return host.sessions[host.focused_session].voice;
     }
 
     fn overMic(self: *const ComposerComponent, x: c_int, y: c_int) bool {
