@@ -82,6 +82,7 @@ pub fn find(terminal: *const ghostty_vt.Terminal) ?PromptBox {
         // A hint is one row; more rows are the user's own lines.
         .typed = lead == 0 and (box.textRows() > 1 or rowHasTypedText(terminal, first)),
         .lead = lead,
+        .away = std.mem.indexOfScalar(RowKind, kinds[box.last + 2 ..], .prompt) != null,
     };
 }
 
@@ -372,6 +373,23 @@ test "onScreen sees an input box at the top of a tall screen, where find does no
     defer asking.deinit(allocator);
     try asking.screens.active.testWriteString(rule ++ "\n Do you trust the files in this folder?\n ❯ 1. Yes\n   2. No");
     try testing.expect(!onScreen(&asking));
+}
+
+test "find tells Claude's keyboard on its agent list from on its input" {
+    const allocator = testing.allocator;
+    const rule = "─" ** 40;
+    // Left arrow from an empty input: the selection mark moves to a
+    // background agent listed under the box.
+    var listing = try ghostty_vt.Terminal.init(allocator, .{ .cols = 40, .rows = 10, .max_scrollback = 0 });
+    defer listing.deinit(allocator);
+    try listing.screens.active.testWriteString(rule ++ "\n❯\u{A0}\n" ++ rule ++ "\n  kimoyo | Fable\n  Enter to view · x to stop\n  ⏺ main\n❯ ◯ general-purpose  Probing\n  ◯ general-purpose  Reading");
+    try testing.expect((find(&listing) orelse return error.TestUnexpectedResult).away);
+
+    // The same list with the mark back on the input.
+    var typing = try ghostty_vt.Terminal.init(allocator, .{ .cols = 40, .rows = 10, .max_scrollback = 0 });
+    defer typing.deinit(allocator);
+    try typing.screens.active.testWriteString(rule ++ "\n❯\u{A0}\n" ++ rule ++ "\n  kimoyo | Fable\n  ⏺ main\n  ◯ general-purpose  Probing\n  ◯ general-purpose  Reading");
+    try testing.expect(!(find(&typing) orelse return error.TestUnexpectedResult).away);
 }
 
 test "ruleName reads the agent's name off the box's top rule" {

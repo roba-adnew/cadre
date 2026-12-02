@@ -826,7 +826,9 @@ pub const ComposerComponent = struct {
         }
         if (!live) return .none;
         if (on) |found| {
-            self.setOff(self.user_hidden or (found.spot.typed and !self.forced_on), host.now_ms);
+            // Claude's keyboard on its agent list: the toggle can't override
+            // this one, since a send would go to the list, not the input.
+            self.setOff(self.user_hidden or found.spot.away or (found.spot.typed and !self.forced_on), host.now_ms);
             // Out of the way, the box stays up until it has slid away.
             return if (self.off and self.slid >= 1) .none else .{ .on_prompt = found };
         }
@@ -1665,6 +1667,34 @@ test "a composer back from stepping aside takes the keyboard back" {
     composer.came_back = false;
     try testing.expect(composer.place(&host) == .on_prompt);
     try testing.expect(!composer.came_back);
+}
+
+test "the composer steps aside while Claude's keyboard is on its agent list" {
+    var sessions = [_]types.SessionUiInfo{
+        .{ .dead = false, .spawned = true, .claude_live = true, .persist_index = 4 },
+    };
+    var host = testHost(&sessions);
+    host.term_cols = 80;
+    host.term_rows = 40;
+    host.full_font = .{ .cell_w = 10, .cell_h = 20, .px = 16, .ascent = 15 };
+    const empty = PromptBox{ .top_rule = 30, .first = 31, .last = 31 };
+    const listing = PromptBox{ .top_rule = 30, .first = 31, .last = 31, .away = true };
+    var composer = ComposerComponent{ .allocator = testing.allocator, .window = undefined, .root = undefined, .view = null, .animate = false };
+
+    sessions[0].prompt_box = empty;
+    try testing.expect(composer.place(&host) == .on_prompt);
+    // Left arrow from the empty box went to Claude: its mark is on the list,
+    // where a send would open or stop an agent. Out of the way, keys to Claude.
+    sessions[0].prompt_box = listing;
+    try testing.expect(composer.place(&host) == .none);
+    try testing.expect(composer.off);
+    // The toggle can't put the box back over it.
+    composer.flipToggle();
+    try testing.expect(composer.place(&host) == .none);
+    // Back on Claude's input: the box returns and asks for the keyboard.
+    sessions[0].prompt_box = empty;
+    try testing.expect(composer.place(&host) == .on_prompt);
+    try testing.expect(composer.came_back);
 }
 
 test "the composer steps aside while Claude's own input holds text" {

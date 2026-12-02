@@ -90,6 +90,11 @@ pub const PromptBox = struct {
     /// of the input when it holds nothing else. Not `typed`: the composer's box
     /// starts right of them, so they stay on show.
     lead: u16 = 0,
+    /// Claude's keyboard is on the list under its input (its agents, with
+    /// "Enter to view · x to stop"), not on the input: its selection mark
+    /// starts a row under the box. Text and Return sent now would drive that
+    /// list, so the composer gets out of the way.
+    away: bool = false,
     /// Rows the input box really is below the rows given here, while the
     /// composer holds its own box still through a paste (composer.zig
     /// `steady`). `prompt_box.find` never sets it.
