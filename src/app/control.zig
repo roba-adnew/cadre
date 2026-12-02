@@ -235,49 +235,58 @@ pub const CloseQueue = struct {
     }
 };
 
-/// How long an `op:"state"` request waits for the runtime to answer.
-const state_wait_ns: u64 = 2 * std.time.ns_per_s;
+/// How long a state or snapshot request waits for the runtime to answer.
+const query_wait_ns: u64 = 2 * std.time.ns_per_s;
 
-/// The `op:"state"` hand-off: the control thread asks, the runtime answers
-/// with a snapshot on its next frame. One slot is enough, since the control
-/// thread serves one connection at a time.
-pub const StateSlot = struct {
+/// What a `QuerySlot` asks the runtime for.
+pub const Query = union(enum) {
+    /// `op:"state"`: windows and terminals (`cadre state`, list_sessions).
+    state,
+    /// `op:"snapshot"`: a window's next frame saved as a PNG (`cadre snapshot`);
+    /// null = the focused window.
+    snapshot: ?usize,
+};
+
+/// The state/snapshot hand-off: the control thread asks, the runtime answers
+/// with a JSON reply line on its next frame. One slot is enough, since the
+/// control thread serves one connection at a time.
+pub const QuerySlot = struct {
     mutex: std.Thread.Mutex = .{},
     condition: std.Thread.Condition = .{},
-    wanted: bool = false,
+    wanted: ?Query = null,
     /// The reply line, allocated by the runtime, freed by the control thread.
     json: ?[]u8 = null,
 
-    /// Runtime: whether a snapshot is being waited for.
-    pub fn isWanted(self: *StateSlot) bool {
+    /// Runtime: the query being waited for, if any.
+    pub fn pending(self: *QuerySlot) ?Query {
         self.mutex.lock();
         defer self.mutex.unlock();
         return self.wanted;
     }
 
-    /// Runtime: hand the snapshot over (null when none could be made).
-    pub fn fulfil(self: *StateSlot, allocator: std.mem.Allocator, json: ?[]u8) void {
+    /// Runtime: hand the reply over (null when none could be made).
+    pub fn fulfil(self: *QuerySlot, allocator: std.mem.Allocator, json: ?[]u8) void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (!self.wanted) {
+        if (self.wanted == null) {
             // The asker timed out and left.
             if (json) |bytes| allocator.free(bytes);
             return;
         }
         self.json = json;
-        self.wanted = false;
+        self.wanted = null;
         self.condition.signal();
     }
 
-    /// Control thread: ask for a snapshot and wait for it; null on timeout.
-    fn take(self: *StateSlot, runtime_wake: ?RuntimeWake) ?[]u8 {
+    /// Control thread: ask and wait for the reply; null on timeout.
+    fn take(self: *QuerySlot, query: Query, runtime_wake: ?RuntimeWake) ?[]u8 {
         self.mutex.lock();
         defer self.mutex.unlock();
-        self.wanted = true;
+        self.wanted = query;
         if (runtime_wake) |waker| waker.notify();
-        while (self.wanted) {
-            self.condition.timedWait(&self.mutex, state_wait_ns) catch {
-                self.wanted = false;
+        while (self.wanted != null) {
+            self.condition.timedWait(&self.mutex, query_wait_ns) catch {
+                self.wanted = null;
                 return null;
             };
         }
@@ -473,7 +482,7 @@ const ControlContext = struct {
     discovery_path: []const u8,
     spawn_queue: *SpawnQueue,
     close_queue: *CloseQueue,
-    state_slot: *StateSlot,
+    query_slot: *QuerySlot,
     stop: *atomic.Value(bool),
     runtime_wake: ?RuntimeWake,
 };
@@ -484,7 +493,7 @@ pub fn startControlThread(
     discovery_path: []const u8,
     spawn_queue: *SpawnQueue,
     close_queue: *CloseQueue,
-    state_slot: *StateSlot,
+    query_slot: *QuerySlot,
     stop: *atomic.Value(bool),
     runtime_wake: ?RuntimeWake,
 ) std.Thread.SpawnError!std.Thread {
@@ -499,7 +508,7 @@ pub fn startControlThread(
         .discovery_path = discovery_path,
         .spawn_queue = spawn_queue,
         .close_queue = close_queue,
-        .state_slot = state_slot,
+        .query_slot = query_slot,
         .stop = stop,
         .runtime_wake = runtime_wake,
     };
@@ -574,7 +583,7 @@ fn controlThreadMain(ctx: ControlContext) !void {
             },
         };
         setFdNonBlocking(conn_fd, "control connection");
-        handleControlConnection(ctx.allocator, conn_fd, ctx.spawn_queue, ctx.close_queue, ctx.state_slot, ctx.runtime_wake);
+        handleControlConnection(ctx.allocator, conn_fd, ctx.spawn_queue, ctx.close_queue, ctx.query_slot, ctx.runtime_wake);
         posix.close(conn_fd);
     }
 }
@@ -600,10 +609,17 @@ fn isCloseRequest(value: std.json.Value) bool {
     return std.mem.eql(u8, op_value.string, "close") or std.mem.eql(u8, op_value.string, "reveal");
 }
 
-fn isStateRequest(value: std.json.Value) bool {
-    if (value != .object) return false;
-    const op_value = value.object.get("op") orelse return false;
-    return op_value == .string and std.mem.eql(u8, op_value.string, "state");
+/// The query an `op:"state"` or `op:"snapshot"` request asks for, else null.
+/// A snapshot takes an optional `"window"` index.
+fn queryOf(value: std.json.Value) ?Query {
+    if (value != .object) return null;
+    const op_value = value.object.get("op") orelse return null;
+    if (op_value != .string) return null;
+    if (std.mem.eql(u8, op_value.string, "state")) return .state;
+    if (!std.mem.eql(u8, op_value.string, "snapshot")) return null;
+    const window = value.object.get("window") orelse return .{ .snapshot = null };
+    // ponytail: a window that isn't a non-negative integer reads as the focused one.
+    return .{ .snapshot = if (window == .integer and window.integer >= 0) @intCast(window.integer) else null };
 }
 
 fn handleControlConnection(
@@ -611,7 +627,7 @@ fn handleControlConnection(
     conn_fd: posix.fd_t,
     spawn_queue: *SpawnQueue,
     close_queue: *CloseQueue,
-    state_slot: *StateSlot,
+    query_slot: *QuerySlot,
     runtime_wake: ?RuntimeWake,
 ) void {
     const bytes = readLineFromFdWithTimeout(allocator, conn_fd, max_message_bytes, control_request_read_timeout_ms) catch |err| {
@@ -642,19 +658,19 @@ fn handleControlConnection(
         return;
     }
 
-    if (isStateRequest(parsed.value)) {
-        const json = state_slot.take(runtime_wake) orelse {
+    if (queryOf(parsed.value)) |query| {
+        const json = query_slot.take(query, runtime_wake) orelse {
             writeControlResponse(conn_fd, .{ .failure = .{
                 .code = .app_not_running,
-                .message = "Cadre did not answer the state request",
+                .message = "Cadre did not answer in time",
             } }) catch |err| {
-                log.debug("failed to write state failure response: {}", .{err});
+                log.debug("failed to write query failure response: {}", .{err});
             };
             return;
         };
         defer allocator.free(json);
         writeAllFd(conn_fd, json) catch |err| {
-            log.debug("failed to write state response: {}", .{err});
+            log.debug("failed to write query response: {}", .{err});
         };
         return;
     }
@@ -1392,6 +1408,20 @@ test "control discovery file names are scoped to the current user and process" {
     try std.testing.expect(isOwnControlDiscoveryFileName(file_name, prefix));
     try std.testing.expect(!isOwnControlDiscoveryFileName("cadre_control.json", prefix));
     try std.testing.expect(!isOwnControlDiscoveryFileName("not_cadre_control_1_2.json", prefix));
+}
+
+fn testQueryOf(text: []const u8) !?Query {
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, text, .{});
+    defer parsed.deinit();
+    return queryOf(parsed.value);
+}
+
+test "queryOf reads state and snapshot requests and leaves the rest" {
+    try std.testing.expectEqual(@as(?Query, .state), try testQueryOf("{\"op\":\"state\"}"));
+    try std.testing.expectEqual(@as(?Query, .{ .snapshot = null }), try testQueryOf("{\"op\":\"snapshot\"}"));
+    try std.testing.expectEqual(@as(?Query, .{ .snapshot = 2 }), try testQueryOf("{\"op\":\"snapshot\",\"window\":2}"));
+    try std.testing.expectEqual(@as(?Query, null), try testQueryOf("{\"op\":\"close\",\"session_id\":1}"));
+    try std.testing.expectEqual(@as(?Query, null), try testQueryOf("{\"cwd\":\"/tmp\"}"));
 }
 
 test "fallback control runtime directory does not use TMPDIR" {

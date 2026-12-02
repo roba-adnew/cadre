@@ -1242,8 +1242,8 @@ const App = struct {
     notify_queue: NotificationQueue,
     control_queue: ControlQueue,
     close_queue: control.CloseQueue,
-    /// `op:"state"` requests (`cadre state`, cadre-mcp's list_sessions).
-    state_slot: control.StateSlot,
+    /// `op:"state"` / `op:"snapshot"` requests (`cadre state`, list_sessions, `cadre snapshot`).
+    query_slot: control.QuerySlot,
     notify_sock: [:0]u8,
     control_sock: [:0]u8,
     control_discovery_path: []u8,
@@ -1528,6 +1528,17 @@ const App = struct {
             return;
         }
         self.focusedWindow().handleExternalCloseRequest(pending, now);
+    }
+
+    /// Mark window `index` (null = the focused one) to save its next frame;
+    /// an unknown window is answered at once.
+    fn requestSnapshot(self: *App, index: ?usize) void {
+        const i = index orelse self.windowIndex(self.focusedWindow());
+        if (i >= self.windows.items.len) {
+            self.query_slot.fulfil(self.allocator, control.controlResponseAlloc(self.allocator, .{ .failure = .{ .code = .not_found, .message = "no Cadre window has that index" } }) catch null);
+            return;
+        }
+        self.windows.items[i].snapshot_wanted = true;
     }
 
     /// The `op:"state"` reply line: each window, then each open terminal in
@@ -2222,6 +2233,8 @@ const Window = struct {
     last_focused_session: usize,
     last_logged_mode: app_state.ViewMode,
     relaunch_trace_frames: u8,
+    /// `cadre snapshot` asked for this window: save the next frame drawn.
+    snapshot_wanted: bool,
     window_close_suppress_countdown: u8,
     pending_comment_send: ?PendingCommentSend,
     hosting_last_poll_ms: ?i64,
@@ -2495,6 +2508,7 @@ const Window = struct {
         self.last_focused_session = self.anim_state.focused_session;
         self.last_logged_mode = self.anim_state.mode;
         self.relaunch_trace_frames = 0;
+        self.snapshot_wanted = false;
         self.window_close_suppress_countdown = 0;
         self.pending_comment_send = null;
         self.hosting_last_poll_ms = null;
@@ -4950,7 +4964,7 @@ const Window = struct {
         const animating = self.anim_state.mode != .Grid and self.anim_state.mode != .Full;
         const ui_needs_frame = self.ui.needsFrame(&ui_render_host);
         const last_render_stale = self.last_render_ns == 0 or (frame_start_ns - self.last_render_ns) >= max_idle_render_gap_ns;
-        const should_render = animating or self.any_session_dirty or ui_needs_frame or self.processed_event or had_notifications or had_control_requests or last_render_stale;
+        const should_render = animating or self.any_session_dirty or ui_needs_frame or self.processed_event or had_notifications or had_control_requests or last_render_stale or self.snapshot_wanted;
 
         if (should_render) {
             // Open grid_font at the grid's target size and render it at its native
@@ -5017,6 +5031,14 @@ const Window = struct {
                 return err;
             };
             self.ui.render(&ui_render_host, self.pw.renderer);
+            if (self.snapshot_wanted) {
+                // Read back before present, as SDL_RenderReadPixels requires.
+                self.snapshot_wanted = false;
+                app.query_slot.fulfil(allocator, self.snapshotJsonAlloc() catch |err| blk: {
+                    log.warn("snapshot of window {d} failed: {}", .{ app.windowIndex(self), err });
+                    break :blk control.controlResponseAlloc(allocator, .{ .failure = .{ .code = .spawn_failed, .message = "Cadre could not save the snapshot (see cadre.log)" } }) catch null;
+                });
+            }
             _ = c.SDL_RenderPresent(self.pw.renderer);
             if (self.relaunch_trace_frames > 0) {
                 log.info("frame trace after render", .{});
@@ -5026,6 +5048,44 @@ const Window = struct {
         }
 
         return !animating and !self.any_session_dirty and !ui_needs_frame and !self.processed_event and !had_notifications and !had_control_requests;
+    }
+
+    /// The frame just drawn, saved as a PNG beside the control socket for
+    /// `cadre snapshot`; returns the reply line. SDL's drawing only: the
+    /// composer's native text view and the quick entry panel are not in it.
+    fn snapshotJsonAlloc(self: *Window) ![]u8 {
+        const app = self.app;
+        const surface = c.SDL_RenderReadPixels(self.pw.renderer, null) orelse {
+            log.warn("SDL_RenderReadPixels failed: {s}", .{c.SDL_GetError()});
+            return error.ReadPixelsFailed;
+        };
+        defer c.SDL_DestroySurface(surface);
+        const index = app.windowIndex(self);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = std.fs.path.dirname(app.control_sock) orelse return error.NoRuntimeDir;
+        const path = try std.fmt.bufPrintZ(&path_buf, "{s}/cadre-snapshot-{d}.png", .{ dir, index });
+        if (!c.SDL_SavePNG(surface, path.ptr)) {
+            log.warn("SDL_SavePNG {s} failed: {s}", .{ path, c.SDL_GetError() });
+            return error.SavePngFailed;
+        }
+
+        var out: std.Io.Writer.Allocating = .init(app.allocator);
+        defer out.deinit();
+        var json: std.json.Stringify = .{ .writer = &out.writer };
+        try json.beginObject();
+        try json.objectField("ok");
+        try json.write(true);
+        try json.objectField("path");
+        try json.write(path);
+        try json.objectField("window");
+        try json.write(index);
+        try json.objectField("width");
+        try json.write(surface.*.w);
+        try json.objectField("height");
+        try json.write(surface.*.h);
+        try json.endObject();
+        try out.writer.writeByte('\n');
+        return try app.allocator.dupe(u8, out.written());
     }
 
     fn endFrame(self: *Window) void {
@@ -5059,7 +5119,7 @@ pub fn run() !void {
     app.close_queue = control.CloseQueue{};
     defer app.close_queue.deinit(allocator);
 
-    app.state_slot = .{};
+    app.query_slot = .{};
 
     app.notify_sock = try notify.getNotifySocketPath(allocator);
     defer allocator.free(app.notify_sock);
@@ -5202,7 +5262,7 @@ pub fn run() !void {
         app.control_discovery_path,
         &app.control_queue,
         &app.close_queue,
-        &app.state_slot,
+        &app.query_slot,
         &app.control_stop,
         .{
             .context = &app.core,
@@ -5440,12 +5500,14 @@ pub fn run() !void {
             app.handleControlClose(request, now);
         }
 
-        if (app.state_slot.isWanted()) {
-            app.state_slot.fulfil(allocator, app.stateJsonAlloc() catch |err| blk: {
+        if (app.query_slot.pending()) |query| switch (query) {
+            .state => app.query_slot.fulfil(allocator, app.stateJsonAlloc() catch |err| blk: {
                 log.warn("failed to build state snapshot: {}", .{err});
                 break :blk null;
-            });
-        }
+            }),
+            // Answered by that window's renderIfNeeded, after it draws this frame.
+            .snapshot => |index| app.requestSnapshot(index),
+        };
 
         var notifications = app.notify_queue.drainAll();
         defer notifications.deinit(allocator);

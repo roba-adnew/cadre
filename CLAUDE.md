@@ -77,13 +77,14 @@ Read these before making any changes:
 
 - Run tests and see output: `zig build test` (the full suite runs in seconds; a test that waits on a reply it never gets must fail, not block: see `replyPipe` in `src/vt_stream.zig`)
 - Ask the running app what is open: `cadre state` from any Cadre terminal (JSON: windows, view mode, composer, voice switches, and every terminal in grid order with its `CADRE_SESSION_ID`, name, hidden flag, cwd and tmux session); MCP clients get the same from `cadre-mcp`'s `list_sessions`. For a hidden test instance, set its `XDG_RUNTIME_DIR` and run that instance's own helper (`$XDG_RUNTIME_DIR/cadre/bin/cadre state`)
+- See what a window draws: `cadre snapshot [window]` saves its next frame as a PNG and prints the path; open it with Read. No Screen Recording prompt (Cadre reads back its own frame), so it works on a hidden test instance unannounced. The composer's native text view and the quick entry panel are not in it
 - Build and check for compiler errors: `zig build`
 - Run linting: `just lint`
 - Search repo: `rg`/`fd`
 
 ### What requires developer assistance
 
-- SDL3 window/rendering (pixels) — developer must describe visual state or provide a screenshot; anything `cadre state` reports needs neither
+- Judging whether a frame looks right, and anything drawn by native AppKit views (the composer's text, the quick entry panel): `cadre snapshot` shows SDL's drawing only
 - Terminal emulation behavior — developer provides screen recordings or descriptions
 
 ### Debug mode

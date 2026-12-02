@@ -511,15 +511,17 @@ app/control.zig
     | spawn requests omit "op"; close requests carry "op":"close"; state requests "op":"state"
     v
 Control socket listener thread in the running app
-    | parses request and queues PendingSpawn or PendingClose, or for a state request
-    | waits (2 s at most) on the single StateSlot
+    | parses request and queues PendingSpawn or PendingClose, or for a state/snapshot
+    | request waits (2 s at most) on the single QuerySlot
     | posts SDL wake event
     v
 app/runtime.zig main loop
     | spawn: validates cwd, chooses or expands a grid slot, ensureSpawnedWithDir()
     | close: resolves the session by id/slot, then despawnSessionAtIndex()
     |        (same close + relayout path as the close-pane keybinding)
-    | state: App.stateJsonAlloc() snapshots windows + sessions into the StateSlot
+    | state: App.stateJsonAlloc() snapshots windows + sessions into the QuerySlot
+    | snapshot: the window renders that frame, Window.snapshotJsonAlloc() reads it
+    |           back before SDL_RenderPresent and saves a PNG beside the socket
     v
 Control response
     | spawn: status + session_id + slot_index, or stable error code
@@ -553,7 +555,7 @@ Rotate: rename active file to cadre-<UTC timestamp>.log and continue in new acti
 | SDL event queue | Keyboard, mouse, window events | Primary user interaction |
 | PTY read | Shell process stdout/stderr | Terminal content updates |
 | Unix domain socket | External AI tools | Status notifications (JSON) |
-| Unix domain socket | `cadre-mcp`, `cadre state` | Local `spawn_session` / `close_session` / `reveal_session` / `list_sessions` control requests |
+| Unix domain socket | `cadre-mcp`, `cadre state`, `cadre snapshot` | Local `spawn_session` / `close_session` / `reveal_session` / `list_sessions` / snapshot control requests |
 | NSEvent modifier monitors | Keyboard, system-wide | The quick entry shortcut (double-tap Option), also while another app is in front |
 | Config files | `~/.config/cadre/` | Startup configuration and persistence |
 
@@ -587,7 +589,7 @@ Rotate: rename active file to cadre-<UTC timestamp>.log and continue in new acti
 | `main.zig` | Thin entrypoint + global logging hook registration | `main()`, `std_options.logFn` | `app/runtime`, `logging` |
 | `mcp/main.zig` | Separate `cadre-mcp` stdio MCP server. Handles JSON-RPC lifecycle methods and exposes the `spawn_session`, `close_session`, `reveal_session` and `list_sessions` tools. | `main()`, `run()` | `app/control` module import, std |
 | `app/runtime.zig` | Application lifetime (`App`), per-window state and behavior (`Window`: create/destroy, handleEvent, pumpSessions, update, renderIfNeeded), frame loop, session spawning, config persistence, logging lifecycle/view-transition markers | `run()`, `App`, `Window` | `platform/sdl`, `session/state`, `render/renderer`, `ui/root`, `config`, `logging`, all `app/*` modules |
-| `app/control.zig` | Local control channel shared by the app and `cadre-mcp`: spawn/close request schemas, discovery file, Unix socket listener, request queues, and response serialization. Close requests are discriminated on the wire by `"op":"close"`, state requests by `"op":"state"` (answered through the one-slot `StateSlot`). | `SpawnRequest`, `SpawnResponse`, `SpawnQueue`, `CloseRequest`, `CloseResponse`, `CloseQueue`, `StateSlot`, `startControlThread()`, `connectAndSendSpawnRequest()`, `connectAndSendCloseRequest()`, `connectAndRequestState()` | std (socket, thread, JSON) |
+| `app/control.zig` | Local control channel shared by the app and `cadre-mcp`: spawn/close request schemas, discovery file, Unix socket listener, request queues, and response serialization. Close requests are discriminated on the wire by `"op":"close"`, state and snapshot requests by `"op":"state"` / `"op":"snapshot"` (answered through the one-slot `QuerySlot`). | `SpawnRequest`, `SpawnResponse`, `SpawnQueue`, `CloseRequest`, `CloseResponse`, `CloseQueue`, `Query`, `QuerySlot`, `startControlThread()`, `connectAndSendSpawnRequest()`, `connectAndSendCloseRequest()`, `connectAndRequestState()` | std (socket, thread, JSON) |
 | `app/prompt_box.zig` | Finds Claude Code's own input box on a terminal's active screen from the first two cells of its bottom rows (a rule, rows starting with "❯", a rule), for the composer to sit on, and whether that input holds text of the user's (default-coloured, undimmed, or more than one row); `makeUiHost` runs it on every visible pane where Claude is live. `onScreen()` answers only whether the box is anywhere on the screen (quick entry's "Claude is up") | `find()`, `onScreen()`, `locate()`, `classify()`, `RowKind` | `ghostty-vt`, `ui/types` |
 | `app/terminal_history.zig` | Extract focused terminal scrollback + viewport text, strip ANSI escape sequences, convert OSC 133 prompt markers into reader-friendly prompt marker lines, and extract agent session IDs from PTY output for resumption | `extractSessionText()`, `extractTerminalText()`, `stripAnsiAlloc()`, `extractAgentSessionId()`, `buildResumeCommand()` | `session/state`, `ghostty-vt`, std |
 | `app/*` (app_state, layout, ui_host, grid_nav, grid_layout, input_keys, input_text, terminal_actions, worktree) | Application logic decomposed by concern: state enums, grid sizing, UI snapshot building, navigation, input encoding, clipboard, worktree commands (with configurable external directory and post-create init) | `ViewMode`, `AnimationState`, `SessionStatus`, `buildUiHost()`, `applyTerminalResize()`, `encodeKey()`, `paste()`, `clear()`, `resolveWorktreeDir()` | `geom`, `anim/easing`, `ui/types`, `ui/session_view_state`, `colors`, `input/mapper`, `session/state`, `c` |

@@ -92,6 +92,7 @@ const cadre_command_script =
     \\    cadre notify   (reads stdin)
     \\    cadre hook claude|codex|gemini
     \\    cadre state [--json]
+    \\    cadre snapshot [window]
     \\"""
     \\import datetime
     \\import json
@@ -172,8 +173,8 @@ const cadre_command_script =
     \\    except Exception:
     \\        pass
     \\
-    \\def cmd_state() -> int:
-    \\    """Print what Cadre has open, as JSON, from its control socket."""
+    \\def control_request(request: dict) -> dict:
+    \\    """Send one request to Cadre's control socket and return its reply."""
     \\    if os.environ.get("XDG_RUNTIME_DIR"):
     \\        base = os.environ["XDG_RUNTIME_DIR"]
     \\    elif sys.platform == "darwin":
@@ -195,15 +196,33 @@ const cadre_command_script =
     \\        except (OSError, ValueError, KeyError):
     \\            continue
     \\        with sock:
-    \\            sock.sendall(b'{"op":"state"}\n')
-    \\            reply = json.loads(sock.makefile().readline() or "{}")
-    \\        if not reply.pop("ok", False):
-    \\            print(reply.get("message", "Cadre did not answer"), file=sys.stderr)
+    \\            sock.sendall((json.dumps(request) + "\n").encode())
+    \\            return json.loads(sock.makefile().readline() or "{}")
+    \\    return {"ok": False, "message": "Cadre is not running"}
+    \\
+    \\def cmd_state() -> int:
+    \\    """Print what Cadre has open, as JSON."""
+    \\    reply = control_request({"op": "state"})
+    \\    if not reply.pop("ok", False):
+    \\        print(reply.get("message", "Cadre did not answer"), file=sys.stderr)
+    \\        return 1
+    \\    print(json.dumps(reply, indent=2))
+    \\    return 0
+    \\
+    \\def cmd_snapshot(window) -> int:
+    \\    """Save a Cadre window's next frame as a PNG and print its path."""
+    \\    request = {"op": "snapshot"}
+    \\    if window is not None:
+    \\        if not window.isdigit():
+    \\            print("Usage: cadre snapshot [window index]", file=sys.stderr)
     \\            return 1
-    \\        print(json.dumps(reply, indent=2))
-    \\        return 0
-    \\    print("Cadre is not running", file=sys.stderr)
-    \\    return 1
+    \\        request["window"] = int(window)
+    \\    reply = control_request(request)
+    \\    if not reply.get("ok"):
+    \\        print(reply.get("message", "Cadre did not answer"), file=sys.stderr)
+    \\        return 1
+    \\    print(reply["path"])
+    \\    return 0
     \\
     \\def cmd_agent_session() -> int:
     \\    # Invoked as a Claude Code SessionStart hook. Claude pipes the hook event
@@ -302,6 +321,7 @@ const cadre_command_script =
     \\        print("       cadre hook claude|codex|gemini", file=sys.stderr)
     \\        print("       cadre story <filename>", file=sys.stderr)
     \\        print("       cadre state [--json]", file=sys.stderr)
+    \\        print("       cadre snapshot [window]", file=sys.stderr)
     \\
     \\def timestamp_suffix() -> str:
     \\    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -656,6 +676,8 @@ const cadre_command_script =
     \\    if cmd == "state":
     \\        # JSON is the only output; --json is accepted for scripts that ask for it.
     \\        return cmd_state()
+    \\    if cmd == "snapshot":
+    \\        return cmd_snapshot(sys.argv[2] if len(sys.argv) >= 3 else None)
     \\    if cmd == "story":
     \\        if len(sys.argv) < 3:
     \\            print("Usage: cadre story <filename>", file=sys.stderr)

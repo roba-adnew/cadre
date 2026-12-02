@@ -288,3 +288,7 @@ An unknown identifier returns the `not_found` tool error.
 ## MCP `list_sessions` and `cadre state`
 
 Both send `{"op":"state"}` on the control socket; the app answers on its next frame with one JSON line (`ok` plus the snapshot, or `ok: false` with a `code` and `message`; the control thread gives up after 2 s). `list_sessions` returns the snapshot as structured content; `cadre state` (the shell helper in every Cadre terminal) finds the newest reachable discovery file the same way `cadre-mcp` does and prints it. Fields are described in the README's MCP section.
+
+## `cadre snapshot`
+
+Sends `{"op":"snapshot","window":N}` (`window` optional, default the focused window). The app marks that window, draws it on the same frame, reads the frame back with `SDL_RenderReadPixels` before presenting, saves it with `SDL_SavePNG` as `cadre-snapshot-<N>.png` in the control socket's directory, and replies `{"ok":true,"path","window","width","height"}`. An unknown window gets `not_found`. Native AppKit views over the SDL window (the composer's text view, the quick entry panel) are not in the image.
