@@ -6,6 +6,8 @@ const atomic = std.atomic;
 const log = std.log.scoped(.control);
 
 pub const max_message_bytes: usize = 64 * 1024;
+/// A state reply lists every terminal, so it gets more room than a request.
+const max_state_bytes: usize = 1024 * 1024;
 const max_cwd_bytes: usize = 4096;
 const max_command_bytes: usize = 16 * 1024;
 const discovery_file_prefix = "cadre_control_";
@@ -233,6 +235,58 @@ pub const CloseQueue = struct {
     }
 };
 
+/// How long an `op:"state"` request waits for the runtime to answer.
+const state_wait_ns: u64 = 2 * std.time.ns_per_s;
+
+/// The `op:"state"` hand-off: the control thread asks, the runtime answers
+/// with a snapshot on its next frame. One slot is enough, since the control
+/// thread serves one connection at a time.
+pub const StateSlot = struct {
+    mutex: std.Thread.Mutex = .{},
+    condition: std.Thread.Condition = .{},
+    wanted: bool = false,
+    /// The reply line, allocated by the runtime, freed by the control thread.
+    json: ?[]u8 = null,
+
+    /// Runtime: whether a snapshot is being waited for.
+    pub fn isWanted(self: *StateSlot) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.wanted;
+    }
+
+    /// Runtime: hand the snapshot over (null when none could be made).
+    pub fn fulfil(self: *StateSlot, allocator: std.mem.Allocator, json: ?[]u8) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!self.wanted) {
+            // The asker timed out and left.
+            if (json) |bytes| allocator.free(bytes);
+            return;
+        }
+        self.json = json;
+        self.wanted = false;
+        self.condition.signal();
+    }
+
+    /// Control thread: ask for a snapshot and wait for it; null on timeout.
+    fn take(self: *StateSlot, runtime_wake: ?RuntimeWake) ?[]u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.wanted = true;
+        if (runtime_wake) |waker| waker.notify();
+        while (self.wanted) {
+            self.condition.timedWait(&self.mutex, state_wait_ns) catch {
+                self.wanted = false;
+                return null;
+            };
+        }
+        const json = self.json;
+        self.json = null;
+        return json;
+    }
+};
+
 pub const ParseSpawnRequestError = error{
     ExpectedObject,
     MissingCwd,
@@ -419,6 +473,7 @@ const ControlContext = struct {
     discovery_path: []const u8,
     spawn_queue: *SpawnQueue,
     close_queue: *CloseQueue,
+    state_slot: *StateSlot,
     stop: *atomic.Value(bool),
     runtime_wake: ?RuntimeWake,
 };
@@ -429,6 +484,7 @@ pub fn startControlThread(
     discovery_path: []const u8,
     spawn_queue: *SpawnQueue,
     close_queue: *CloseQueue,
+    state_slot: *StateSlot,
     stop: *atomic.Value(bool),
     runtime_wake: ?RuntimeWake,
 ) std.Thread.SpawnError!std.Thread {
@@ -443,6 +499,7 @@ pub fn startControlThread(
         .discovery_path = discovery_path,
         .spawn_queue = spawn_queue,
         .close_queue = close_queue,
+        .state_slot = state_slot,
         .stop = stop,
         .runtime_wake = runtime_wake,
     };
@@ -517,7 +574,7 @@ fn controlThreadMain(ctx: ControlContext) !void {
             },
         };
         setFdNonBlocking(conn_fd, "control connection");
-        handleControlConnection(ctx.allocator, conn_fd, ctx.spawn_queue, ctx.close_queue, ctx.runtime_wake);
+        handleControlConnection(ctx.allocator, conn_fd, ctx.spawn_queue, ctx.close_queue, ctx.state_slot, ctx.runtime_wake);
         posix.close(conn_fd);
     }
 }
@@ -543,11 +600,18 @@ fn isCloseRequest(value: std.json.Value) bool {
     return std.mem.eql(u8, op_value.string, "close") or std.mem.eql(u8, op_value.string, "reveal");
 }
 
+fn isStateRequest(value: std.json.Value) bool {
+    if (value != .object) return false;
+    const op_value = value.object.get("op") orelse return false;
+    return op_value == .string and std.mem.eql(u8, op_value.string, "state");
+}
+
 fn handleControlConnection(
     allocator: std.mem.Allocator,
     conn_fd: posix.fd_t,
     spawn_queue: *SpawnQueue,
     close_queue: *CloseQueue,
+    state_slot: *StateSlot,
     runtime_wake: ?RuntimeWake,
 ) void {
     const bytes = readLineFromFdWithTimeout(allocator, conn_fd, max_message_bytes, control_request_read_timeout_ms) catch |err| {
@@ -575,6 +639,23 @@ fn handleControlConnection(
 
     if (isCloseRequest(parsed.value)) {
         handleCloseConnection(allocator, conn_fd, parsed.value, close_queue, runtime_wake);
+        return;
+    }
+
+    if (isStateRequest(parsed.value)) {
+        const json = state_slot.take(runtime_wake) orelse {
+            writeControlResponse(conn_fd, .{ .failure = .{
+                .code = .app_not_running,
+                .message = "Cadre did not answer the state request",
+            } }) catch |err| {
+                log.debug("failed to write state failure response: {}", .{err});
+            };
+            return;
+        };
+        defer allocator.free(json);
+        writeAllFd(conn_fd, json) catch |err| {
+            log.debug("failed to write state response: {}", .{err});
+        };
         return;
     }
 
@@ -1006,6 +1087,20 @@ pub fn connectAndSendCloseRequest(
     const response_bytes = try readLineFromFdWithTimeout(allocator, connection.fd, max_message_bytes, null);
     defer allocator.free(response_bytes);
     return try parseControlCloseResponse(allocator, response_bytes);
+}
+
+/// Ask the running Cadre for its state; returns the reply line (`ok` plus the
+/// snapshot, or `ok:false` with a code and message). Caller frees.
+pub fn connectAndRequestState(allocator: std.mem.Allocator) ![]u8 {
+    var connection = connectToNewestControlSocket(allocator) catch |err| switch (err) {
+        error.NoControlDiscoveryFile => return controlResponseAlloc(allocator, .{ .failure = .{ .code = .app_not_running, .message = "Cadre is not running" } }),
+        error.NoLiveControlSocket => return controlResponseAlloc(allocator, .{ .failure = .{ .code = .app_not_running, .message = "Cadre is not accepting control requests" } }),
+        else => return err,
+    };
+    defer connection.deinit(allocator);
+
+    try writeAllFd(connection.fd, "{\"op\":\"state\"}\n");
+    return try readLineFromFdWithTimeout(allocator, connection.fd, max_state_bytes, null);
 }
 
 const ControlConnection = struct {

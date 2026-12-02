@@ -8,6 +8,7 @@ const server_version = "0.1.0";
 const tool_name = "spawn_session";
 const close_tool_name = "close_session";
 const reveal_tool_name = "reveal_session";
+const list_tool_name = "list_sessions";
 
 const JsonRpcErrorCode = enum(i32) {
     parse_error = -32700,
@@ -141,6 +142,8 @@ fn handleToolsCall(
         try handleCloseToolCall(allocator, stdout_file, id_value, params.object.get("arguments"), false);
     } else if (std.mem.eql(u8, name_value.string, reveal_tool_name)) {
         try handleCloseToolCall(allocator, stdout_file, id_value, params.object.get("arguments"), true);
+    } else if (std.mem.eql(u8, name_value.string, list_tool_name)) {
+        try handleListToolCall(allocator, stdout_file, id_value);
     } else {
         try writeJsonRpcError(allocator, stdout_file, id_value, .invalid_params, "unknown tool");
     }
@@ -226,6 +229,75 @@ fn handleCloseToolCall(
     }
 }
 
+fn handleListToolCall(
+    allocator: std.mem.Allocator,
+    stdout_file: std.fs.File,
+    id_value: ?std.json.Value,
+) !void {
+    const reply = control.connectAndRequestState(allocator) catch |err| {
+        var message_buf: [160]u8 = undefined;
+        const message = std.fmt.bufPrint(&message_buf, "failed to contact Cadre: {}", .{err}) catch |fmt_err| blk: {
+            log.debug("failed to format Cadre contact error: {}", .{fmt_err});
+            break :blk "failed to contact Cadre";
+        };
+        try writeToolFailure(allocator, stdout_file, id_value, .app_not_running, message);
+        return;
+    };
+    defer allocator.free(reply);
+    try writeListToolResult(allocator, stdout_file, id_value, reply);
+}
+
+/// Cadre's state reply as the tool result: the whole snapshot as
+/// structuredContent and as text, or Cadre's failure as a tool error.
+fn writeListToolResult(
+    allocator: std.mem.Allocator,
+    stdout_file: std.fs.File,
+    id_value: ?std.json.Value,
+    reply: []const u8,
+) !void {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, reply, .{}) catch {
+        try writeToolFailure(allocator, stdout_file, id_value, .app_not_running, "Cadre sent a state reply that is not JSON");
+        return;
+    };
+    defer parsed.deinit();
+    const ok = if (parsed.value == .object) parsed.value.object.get("ok") else null;
+    if (ok == null or ok.? != .bool or !ok.?.bool) {
+        const message = if (parsed.value == .object) parsed.value.object.get("message") else null;
+        const code_value = if (parsed.value == .object) parsed.value.object.get("code") else null;
+        const code = if (code_value) |c| if (c == .string) control.SpawnErrorCode.fromString(c.string) else null else null;
+        try writeToolFailure(
+            allocator,
+            stdout_file,
+            id_value,
+            code orelse .app_not_running,
+            if (message) |m| if (m == .string) m.string else "Cadre refused the state request" else "Cadre refused the state request",
+        );
+        return;
+    }
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var json: std.json.Stringify = .{ .writer = &out.writer };
+
+    try beginRpcResult(&json, id_value);
+    try json.objectField("content");
+    try json.beginArray();
+    try json.beginObject();
+    try json.objectField("type");
+    try json.write("text");
+    try json.objectField("text");
+    try json.write(std.mem.trimRight(u8, reply, "\n"));
+    try json.endObject();
+    try json.endArray();
+    try json.objectField("structuredContent");
+    try json.write(parsed.value);
+    try json.objectField("isError");
+    try json.write(false);
+    try endRpcResult(&json);
+
+    try writeJsonLine(stdout_file, out.written());
+}
+
 fn writeInitializeResult(
     allocator: std.mem.Allocator,
     stdout_file: std.fs.File,
@@ -286,10 +358,30 @@ fn writeToolsListResult(
     try writeSpawnSessionTool(&json);
     try writeCloseSessionTool(&json, close_tool_name, "Ask the running Cadre app to close a terminal session and reclaim its grid slot.");
     try writeCloseSessionTool(&json, reveal_tool_name, "Ask the running Cadre app to show a terminal session in the grid and focus it: a hidden session is unhidden, and a zoomed pane drops back to the grid.");
+    try writeListSessionsTool(&json);
     try json.endArray();
     try endRpcResult(&json);
 
     try writeJsonLine(stdout_file, out.written());
+}
+
+fn writeListSessionsTool(json: *std.json.Stringify) !void {
+    try json.beginObject();
+    try json.objectField("name");
+    try json.write(list_tool_name);
+    try json.objectField("description");
+    try json.write("What the running Cadre app has open: its windows (view, focused session, composer off), the global voice switch, and every terminal in grid order with its id (the CADRE_SESSION_ID its shell sees, and the id close_session and reveal_session take), its name as Cadre lists it (null = a plain shell), window, hidden, cwd, tmux session, whether Claude is live in it, and its agent session id.");
+    try json.objectField("inputSchema");
+    try json.beginObject();
+    try json.objectField("type");
+    try json.write("object");
+    try json.objectField("additionalProperties");
+    try json.write(false);
+    try json.objectField("properties");
+    try json.beginObject();
+    try json.endObject();
+    try json.endObject();
+    try json.endObject();
 }
 
 fn writeSpawnSessionTool(json: *std.json.Stringify) !void {
@@ -637,7 +729,7 @@ fn writeJsonLine(stdout_file: std.fs.File, bytes: []const u8) !void {
     try stdout_file.writeAll("\n");
 }
 
-test "tools/list exposes spawn_session, close_session and reveal_session" {
+test "tools/list exposes spawn_session, close_session, reveal_session and list_sessions" {
     const allocator = std.testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -657,13 +749,39 @@ test "tools/list exposes spawn_session, close_session and reveal_session" {
     const result_value = parsed.value.object.get("result") orelse return error.TestUnexpectedResult;
     const tools_value = result_value.object.get("tools") orelse return error.TestUnexpectedResult;
     const tools = tools_value.array;
-    try std.testing.expectEqual(@as(usize, 3), tools.items.len);
+    try std.testing.expectEqual(@as(usize, 4), tools.items.len);
     const first_name = tools.items[0].object.get("name") orelse return error.TestUnexpectedResult;
     const second_name = tools.items[1].object.get("name") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(tool_name, first_name.string);
     try std.testing.expectEqualStrings(close_tool_name, second_name.string);
     const third_name = tools.items[2].object.get("name") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(reveal_tool_name, third_name.string);
+    const fourth_name = tools.items[3].object.get("name") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(list_tool_name, fourth_name.string);
+}
+
+test "list tool passes Cadre's state through, and its refusal as a tool error" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var out = try tmp.dir.createFile("list.jsonl", .{ .truncate = true });
+    try writeListToolResult(allocator, out, .{ .integer = 4 }, "{\"ok\":true,\"sessions\":[{\"id\":7,\"name\":\"campaigner\"}]}\n");
+    try writeListToolResult(allocator, out, .{ .integer = 5 }, "{\"ok\":false,\"code\":\"app_not_running\",\"message\":\"Cadre is not running\"}\n");
+    out.close();
+
+    const input = try tmp.dir.readFileAlloc(allocator, "list.jsonl", 16 * 1024);
+    defer allocator.free(input);
+    var lines = std.mem.splitScalar(u8, std.mem.trim(u8, input, "\n"), '\n');
+
+    const listed = lines.next() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, listed, "\"structuredContent\":{\"ok\":true,\"sessions\":[{\"id\":7,\"name\":\"campaigner\"}]}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "\"isError\":false") != null);
+
+    const refused = lines.next() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, refused, "\"message\":\"Cadre is not running\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, refused, "\"isError\":true") != null);
 }
 
 test "close tool success response carries status closed and session_id" {

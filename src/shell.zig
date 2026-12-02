@@ -91,6 +91,7 @@ const cadre_command_script =
     \\    cadre notify <state|json>
     \\    cadre notify   (reads stdin)
     \\    cadre hook claude|codex|gemini
+    \\    cadre state [--json]
     \\"""
     \\import datetime
     \\import json
@@ -170,6 +171,39 @@ const cadre_command_script =
     \\        sock.close()
     \\    except Exception:
     \\        pass
+    \\
+    \\def cmd_state() -> int:
+    \\    """Print what Cadre has open, as JSON, from its control socket."""
+    \\    if os.environ.get("XDG_RUNTIME_DIR"):
+    \\        base = os.environ["XDG_RUNTIME_DIR"]
+    \\    elif sys.platform == "darwin":
+    \\        base = os.path.expanduser("~/Library/Caches/Cadre/runtime")
+    \\    else:
+    \\        base = os.path.expanduser("~/.cache/cadre/runtime")
+    \\    prefix = f"cadre_control_{os.getuid()}_"
+    \\    try:
+    \\        found = [os.path.join(base, f) for f in os.listdir(base) if f.startswith(prefix) and f.endswith(".json")]
+    \\    except OSError:
+    \\        found = []
+    \\    # The newest Cadre that still answers, as cadre-mcp picks.
+    \\    for path in sorted(found, key=os.path.getmtime, reverse=True):
+    \\        try:
+    \\            with open(path) as f:
+    \\                sock_path = json.load(f)["socket_path"]
+    \\            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    \\            sock.connect(sock_path)
+    \\        except (OSError, ValueError, KeyError):
+    \\            continue
+    \\        with sock:
+    \\            sock.sendall(b'{"op":"state"}\n')
+    \\            reply = json.loads(sock.makefile().readline() or "{}")
+    \\        if not reply.pop("ok", False):
+    \\            print(reply.get("message", "Cadre did not answer"), file=sys.stderr)
+    \\            return 1
+    \\        print(json.dumps(reply, indent=2))
+    \\        return 0
+    \\    print("Cadre is not running", file=sys.stderr)
+    \\    return 1
     \\
     \\def cmd_agent_session() -> int:
     \\    # Invoked as a Claude Code SessionStart hook. Claude pipes the hook event
@@ -267,6 +301,7 @@ const cadre_command_script =
     \\        print("       cadre notify  (reads stdin)", file=sys.stderr)
     \\        print("       cadre hook claude|codex|gemini", file=sys.stderr)
     \\        print("       cadre story <filename>", file=sys.stderr)
+    \\        print("       cadre state [--json]", file=sys.stderr)
     \\
     \\def timestamp_suffix() -> str:
     \\    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -618,6 +653,9 @@ const cadre_command_script =
     \\            return install_gemini()
     \\        print_usage()
     \\        return 1
+    \\    if cmd == "state":
+    \\        # JSON is the only output; --json is accepted for scripts that ask for it.
+    \\        return cmd_state()
     \\    if cmd == "story":
     \\        if len(sys.argv) < 3:
     \\            print("Usage: cadre story <filename>", file=sys.stderr)

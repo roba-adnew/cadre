@@ -75,14 +75,15 @@ Read these before making any changes:
 
 ### What the agent can do independently
 
-- Run tests and see output: `zig build test`
+- Run tests and see output: `zig build test` (the full suite runs in seconds; a test that waits on a reply it never gets must fail, not block: see `replyPipe` in `src/vt_stream.zig`)
+- Ask the running app what is open: `cadre state` from any Cadre terminal (JSON: windows, view mode, composer, voice switches, and every terminal in grid order with its `CADRE_SESSION_ID`, name, hidden flag, cwd and tmux session); MCP clients get the same from `cadre-mcp`'s `list_sessions`. For a hidden test instance, set its `XDG_RUNTIME_DIR` and run that instance's own helper (`$XDG_RUNTIME_DIR/cadre/bin/cadre state`)
 - Build and check for compiler errors: `zig build`
 - Run linting: `just lint`
 - Search repo: `rg`/`fd`
 
 ### What requires developer assistance
 
-- SDL3 window/rendering — developer must describe visual state or provide a screenshot
+- SDL3 window/rendering (pixels) — developer must describe visual state or provide a screenshot; anything `cadre state` reports needs neither
 - Terminal emulation behavior — developer provides screen recordings or descriptions
 
 ### Debug mode

@@ -42,7 +42,7 @@ Cadre solves this with a grid view that keeps all your agents visible, with **st
 - **Hide terminals** (⌘J / ⌘⇧J) — pull a terminal out of the grid with ⌘J to declutter (it keeps running in the background); press ⌘⇧J to open a searchable switcher listing the hidden terminals grouped by repo (an orange heading with the folder's name, then each terminal there by its agent's name, or `shell` when no agent named it; the same grouping and order as Cadre Dispatch's agent picker) with live agent status (needs you / working / done / idle — driven by Claude's hooks: "needs you" only appears for real permission/input requests (not a session idling at the prompt), "working" only shows while Claude is actually processing, and "needs you" / "done" are sticky cues that clear back to idle once you view the terminal; "hosting" when the terminal is serving a local TCP port, and a plain dash when Claude never ran there), then filter by typing the folder or agent name, navigate with arrows or the mouse, and Enter/click to bring one back into the grid (hovering a row shows an × at its right edge; click it to close that terminal without revealing it, with the usual confirmation when a process is still running). A count pill in the top-right corner shows how many are hidden, and hidden terminals stay hidden across restarts
 - **Diff review comments** — click diff lines in the ⌘D overlay to leave inline comments with multiline wrapping, then send them all to a running agent (or start one) with the "Send to agent" button
 - **Story viewer** — run `cadre story <filename>` to open a scrollable overlay that renders PR story files with prose text and diff-colored code blocks
-- **MCP session control** — run `cadre-mcp` from an MCP client to ask the running Cadre app to create a terminal session in a requested working directory (`spawn_session`) close one and reclaim its slot (`close_session`), or show one in the grid (`reveal_session`)
+- **MCP session control** — run `cadre-mcp` from an MCP client to ask the running Cadre app to create a terminal session in a requested working directory (`spawn_session`) close one and reclaim its slot (`close_session`), show one in the grid (`reveal_session`), or list what is open and what each terminal is called (`list_sessions`, also `cadre state` from any Cadre terminal)
 - **Reader mode** (⌘R) — open a centered markdown reader for the selected terminal's history (works in full view and grid) with live updates, bottom pinning, incremental search (⌘F, Enter/Shift+Enter), markdown tables with inline cell styling (bold/italic/code/links/strikethrough), task checkboxes (emoji), clickable links, shared draggable scrollbar, and left-to-right gradient separators before command prompts (OSC 133 + fallback heuristics)
 
 ### Terminal Essentials
@@ -140,7 +140,7 @@ cadre hook gemini
 
 ## MCP
 
-`cadre-mcp` is a stdio MCP server for local clients. It exposes three tools, `spawn_session`, `close_session` and `reveal_session`, which forward the request to the running Cadre app. It does not launch Cadre by itself.
+`cadre-mcp` is a stdio MCP server for local clients. It exposes four tools, `spawn_session`, `close_session`, `reveal_session` and `list_sessions`, which forward the request to the running Cadre app. It does not launch Cadre by itself.
 
 `spawn_session` arguments:
 ```json
@@ -160,6 +160,20 @@ cadre hook gemini
 On success it returns structured content with `status: "closed"` and the `session_id`. An unknown identifier returns an MCP tool error with code `not_found`.
 
 `reveal_session` takes the same identifier and shows that session in the grid, focused: a hidden session is unhidden (it lands at the end of the grid), and a zoomed pane drops back to the grid. It returns `status: "revealed"` and the `session_id`.
+
+`list_sessions` takes no arguments and returns what Cadre has open, the same snapshot `cadre state` prints (see below), as structured content. Inside a Cadre terminal, `cadre state` prints it as JSON:
+```json
+{
+  "voice": true,
+  "windows": [{ "index": 0, "focused": true, "view": "Grid", "focused_session": 7, "composer_off": false }],
+  "sessions": [
+    { "id": 7, "name": "campaigner", "window": 0, "slot": 2, "hidden": false, "dead": false,
+      "cwd": "/Users/me/repos/kimoyo", "tmux_session": "cadre-<epoch>-7", "claude_live": true,
+      "agent": "claude", "agent_session_id": "ef9d307e-…", "voice": "on" }
+  ]
+}
+```
+`sessions` lists every open terminal in grid order, window by window. `id` is the terminal's `CADRE_SESSION_ID`, the `session_id` the other tools take. `name` is the agent's name as Cadre lists it (the hidden-terminals switcher shows `shell` where it is `null`): from Claude's terminal title, or, when the title isn't Claude's (a `claude attach` view of a background session), from the rule over Claude's input box. `voice` is the global readout switch, and each session's `voice` is `on`, `silenced` or `muted`.
 
 For release downloads, use:
 ```bash

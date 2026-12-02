@@ -137,7 +137,7 @@ pub fn setEpoch(epoch: []const u8) void {
 
 /// Build a session name `cadre-<epoch>-<index>` (or the legacy
 /// `cadre-<index>` when no epoch is set). Caller owns the result.
-fn sessionName(allocator: std.mem.Allocator, persist_index: usize) ?[:0]u8 {
+pub fn sessionName(allocator: std.mem.Allocator, persist_index: usize) ?[:0]u8 {
     const built = if (epoch_len == 0)
         allocZ(allocator, "cadre-{d}", .{persist_index})
     else

@@ -2,7 +2,7 @@
 
 Cadre exposes a Unix domain socket to let external tools (Claude Code, Codex, Gemini CLI, etc.) signal UI states.
 
-Cadre also ships `cadre-mcp`, a separate stdio MCP helper that lets local MCP clients ask the running app to create new terminal sessions and close existing ones.
+Cadre also ships `cadre-mcp`, a separate stdio MCP helper that lets local MCP clients ask the running app to create new terminal sessions, close or reveal existing ones, and list what is open.
 
 ## Socket Protocol
 
@@ -19,7 +19,7 @@ Examples:
 
 ## MCP tools
 
-`cadre-mcp` is launched by an MCP client as a stdio server. It exposes three tools, `spawn_session`, `close_session` and `reveal_session`, and forwards each call to the running Cadre app through a local Unix-domain control socket. The helper is not a daemon and does not launch the GUI app if Cadre is not already running.
+`cadre-mcp` is launched by an MCP client as a stdio server. It exposes four tools, `spawn_session`, `close_session`, `reveal_session` and `list_sessions`, and forwards each call to the running Cadre app through a local Unix-domain control socket. The helper is not a daemon and does not launch the GUI app if Cadre is not already running.
 
 ## MCP `spawn_session`
 
@@ -284,3 +284,7 @@ Successful calls return MCP structured content like:
 ```
 
 An unknown identifier returns the `not_found` tool error.
+
+## MCP `list_sessions` and `cadre state`
+
+Both send `{"op":"state"}` on the control socket; the app answers on its next frame with one JSON line (`ok` plus the snapshot, or `ok: false` with a `code` and `message`; the control thread gives up after 2 s). `list_sessions` returns the snapshot as structured content; `cadre state` (the shell helper in every Cadre terminal) finds the newest reachable discovery file the same way `cadre-mcp` does and prints it. Fields are described in the README's MCP section.

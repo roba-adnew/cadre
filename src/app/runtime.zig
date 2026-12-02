@@ -1242,6 +1242,8 @@ const App = struct {
     notify_queue: NotificationQueue,
     control_queue: ControlQueue,
     close_queue: control.CloseQueue,
+    /// `op:"state"` requests (`cadre state`, cadre-mcp's list_sessions).
+    state_slot: control.StateSlot,
     notify_sock: [:0]u8,
     control_sock: [:0]u8,
     control_discovery_path: []u8,
@@ -1526,6 +1528,77 @@ const App = struct {
             return;
         }
         self.focusedWindow().handleExternalCloseRequest(pending, now);
+    }
+
+    /// The `op:"state"` reply line: each window, then each open terminal in
+    /// grid order with the name Cadre lists it by (null = "shell").
+    fn stateJsonAlloc(self: *App) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        var json: std.json.Stringify = .{ .writer = &out.writer };
+
+        try json.beginObject();
+        try json.objectField("ok");
+        try json.write(true);
+        try json.objectField("voice");
+        try json.write(self.voice_on);
+        try json.objectField("windows");
+        try json.beginArray();
+        for (self.windows.items, 0..) |w, i| {
+            const focused = w.anim_state.focused_session;
+            try json.beginObject();
+            try json.objectField("index");
+            try json.write(i);
+            try json.objectField("focused");
+            try json.write(w.window_focused);
+            try json.objectField("view");
+            try json.write(@tagName(w.anim_state.mode));
+            try json.objectField("focused_session");
+            try json.write(if (focused < w.sessions.len and w.sessions[focused].spawned) w.sessions[focused].id else null);
+            try json.objectField("composer_off");
+            try json.write(w.composer_component.off);
+            try json.endObject();
+        }
+        try json.endArray();
+        try json.objectField("sessions");
+        try json.beginArray();
+        for (self.windows.items, 0..) |w, i| {
+            for (w.sessions) |s| {
+                if (!s.spawned) continue;
+                try json.beginObject();
+                try json.objectField("id");
+                try json.write(s.id);
+                try json.objectField("name");
+                try json.write(s.title);
+                try json.objectField("window");
+                try json.write(i);
+                try json.objectField("slot");
+                try json.write(s.slot_index);
+                try json.objectField("hidden");
+                try json.write(s.hidden);
+                try json.objectField("dead");
+                try json.write(s.dead);
+                try json.objectField("cwd");
+                try json.write(s.cwd_path);
+                try json.objectField("tmux_session");
+                const tmux_name = if (s.tmux_backed) tmux.sessionName(self.allocator, s.persist_index) else null;
+                defer if (tmux_name) |n| self.allocator.free(n);
+                try json.write(tmux_name);
+                try json.objectField("claude_live");
+                try json.write(s.claude_title_live or s.claude_fg_live);
+                try json.objectField("agent");
+                try json.write(if (s.agent_kind) |k| @tagName(k) else null);
+                try json.objectField("agent_session_id");
+                try json.write(s.agent_session_id);
+                try json.objectField("voice");
+                try json.write(@tagName(s.voice));
+                try json.endObject();
+            }
+        }
+        try json.endArray();
+        try json.endObject();
+        try out.writer.writeByte('\n');
+        return try self.allocator.dupe(u8, out.written());
     }
 
     /// Route an external notification to the window owning the session.
@@ -4986,6 +5059,8 @@ pub fn run() !void {
     app.close_queue = control.CloseQueue{};
     defer app.close_queue.deinit(allocator);
 
+    app.state_slot = .{};
+
     app.notify_sock = try notify.getNotifySocketPath(allocator);
     defer allocator.free(app.notify_sock);
 
@@ -5127,6 +5202,7 @@ pub fn run() !void {
         app.control_discovery_path,
         &app.control_queue,
         &app.close_queue,
+        &app.state_slot,
         &app.control_stop,
         .{
             .context = &app.core,
@@ -5362,6 +5438,13 @@ pub fn run() !void {
         if (close_requests.items.len > 0) had_control_requests = true;
         for (close_requests.items) |*request| {
             app.handleControlClose(request, now);
+        }
+
+        if (app.state_slot.isWanted()) {
+            app.state_slot.fulfil(allocator, app.stateJsonAlloc() catch |err| blk: {
+                log.warn("failed to build state snapshot: {}", .{err});
+                break :blk null;
+            });
         }
 
         var notifications = app.notify_queue.drainAll();
