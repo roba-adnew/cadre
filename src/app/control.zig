@@ -1305,7 +1305,8 @@ test "fallback control runtime directory does not use TMPDIR" {
     const path = try fallbackControlRuntimeDirAlloc(allocator);
     defer allocator.free(path);
 
-    try std.testing.expect(std.mem.indexOf(u8, path, "cadre") != null);
+    // "Cadre" on macOS (~/Library/Caches/Cadre), "cadre" elsewhere.
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(path, "cadre") != null);
     try std.testing.expect(std.mem.indexOf(u8, path, "nix-shell.") == null);
 }
 
