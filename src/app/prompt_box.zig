@@ -95,6 +95,44 @@ pub fn onScreen(terminal: *const ghostty_vt.Terminal) bool {
     return locate(rowKinds(terminal, &buf)) != null;
 }
 
+/// The name Claude Code prints on its input box's top rule ("──── analyst ─"),
+/// written into `buf`; null while no box is up or its rule carries no name.
+/// Looks at the whole screen, as `onScreen` does.
+pub fn ruleName(terminal: *const ghostty_vt.Terminal, buf: []u8) ?[]const u8 {
+    if (terminal.cols < 2) return null;
+    var kinds_buf: [whole_screen_rows]RowKind = undefined;
+    const kinds = rowKinds(terminal, &kinds_buf);
+    const box = locate(kinds) orelse return null;
+    const rule_row = terminal.rows - kinds.len + box.top_rule;
+    var len: usize = 0;
+    for (0..terminal.cols) |col| {
+        const cp: u21 = switch (cellCodepoint(terminal, col, rule_row)) {
+            0, 0xA0 => ' ',
+            else => |cp| cp,
+        };
+        if (len == 0 and cp == rule_char) continue; // the rule's leading run
+        // ponytail: a name too long for `buf`, or a cell that isn't valid
+        // UTF-8, leaves the pane unnamed; a wide character's spacer cell reads as a space.
+        const n = std.unicode.utf8CodepointSequenceLength(cp) catch return null;
+        if (len + n > buf.len) return null;
+        _ = std.unicode.utf8Encode(cp, buf[len..]) catch return null;
+        len += n;
+    }
+    return nameOnRule(buf[0..len]);
+}
+
+/// The text set in a rule's run of "─" (" analyst ─" gives "analyst"), or
+/// null for a bare rule.
+pub fn nameOnRule(row: []const u8) ?[]const u8 {
+    const rule = "─";
+    var rest = std.mem.trimRight(u8, row, " ");
+    if (!std.mem.endsWith(u8, rest, rule)) return null;
+    while (std.mem.endsWith(u8, rest, rule)) rest = rest[0 .. rest.len - rule.len];
+    while (std.mem.startsWith(u8, rest, rule)) rest = rest[rule.len..];
+    const name = std.mem.trim(u8, rest, " ");
+    return if (name.len == 0) null else name;
+}
+
 /// What the screen's last `buf.len` rows are, top to bottom.
 fn rowKinds(terminal: *const ghostty_vt.Terminal, buf: []RowKind) []const RowKind {
     const rows: usize = terminal.rows;
@@ -334,6 +372,35 @@ test "onScreen sees an input box at the top of a tall screen, where find does no
     defer asking.deinit(allocator);
     try asking.screens.active.testWriteString(rule ++ "\n Do you trust the files in this folder?\n ❯ 1. Yes\n   2. No");
     try testing.expect(!onScreen(&asking));
+}
+
+test "ruleName reads the agent's name off the box's top rule" {
+    const allocator = testing.allocator;
+    var named = try ghostty_vt.Terminal.init(allocator, .{ .cols = 40, .rows = 8, .max_scrollback = 0 });
+    defer named.deinit(allocator);
+    try named.screens.active.testWriteString("reply\n\n" ++ "─" ** 26 ++ " campaigner ─\n❯\u{A0}\n" ++ "─" ** 40 ++ "\n  status");
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("campaigner", ruleName(&named, &buf) orelse return error.TestUnexpectedResult);
+
+    // At the top of a tall screen too, above the rows `find` looks at.
+    var tall = try ghostty_vt.Terminal.init(allocator, .{ .cols = 40, .rows = scan_rows + 10, .max_scrollback = 0 });
+    defer tall.deinit(allocator);
+    try tall.screens.active.testWriteString("─" ** 30 ++ " analyst ─\n❯\u{A0}\n" ++ "─" ** 40 ++ "\n  status");
+    try testing.expect(find(&tall) == null);
+    try testing.expectEqualStrings("analyst", ruleName(&tall, &buf) orelse return error.TestUnexpectedResult);
+
+    // An unnamed session's rule is bare.
+    var bare = try testTerminal(allocator, "", .plain);
+    defer bare.deinit(allocator);
+    try testing.expect(ruleName(&bare, &buf) == null);
+}
+
+test "nameOnRule takes the text inside a rule" {
+    try testing.expectEqualStrings("analyst", nameOnRule(" analyst ─").?);
+    try testing.expectEqualStrings("ant trade", nameOnRule(" ant trade ──  ").?);
+    try testing.expect(nameOnRule("") == null);
+    try testing.expect(nameOnRule("─────") == null);
+    try testing.expect(nameOnRule(" text with no rule after it") == null);
 }
 
 test "find tells attached images alone from text of the user's" {

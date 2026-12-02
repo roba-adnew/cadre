@@ -525,6 +525,19 @@ fn findNextFreeSlotAfter(
     return null;
 }
 
+/// A pane whose title isn't Claude's (`claude attach`, which titles it with the
+/// bare name or not at all) is named by the rule over Claude's input box, as
+/// Cadre Dispatch used to do on its own.
+fn nameFromInputBox(session: *SessionState) void {
+    if (session.claude_title_live) return;
+    const terminal = if (session.terminal) |*t| t else return;
+    var buf: [256]u8 = undefined;
+    const name = prompt_box.ruleName(terminal, &buf) orelse return;
+    session.setName(name) catch |err| {
+        log.warn("session {d}: failed to store the input box's name: {}", .{ session.id, err });
+    };
+}
+
 fn findSessionIndexById(sessions: []const *SessionState, session_id: usize) ?usize {
     for (sessions, 0..) |session, idx| {
         if (session.spawned and session.id == session_id) return idx;
@@ -4132,11 +4145,13 @@ const Window = struct {
                 log.info("frame trace before process session idx={d} id={d}", .{ session.slot_index, session.id });
             }
             session.checkAlive();
+            const epoch_before = session.render_epoch;
             session.processOutput() catch |err| {
                 reportSessionFailure(session, err, "process_output");
                 session.failAndTerminate();
                 continue;
             };
+            if (session.render_epoch != epoch_before) nameFromInputBox(session);
             session.flushPendingWrites() catch |err| {
                 reportSessionFailure(session, err, "flush_pending_writes");
                 session.failAndTerminate();

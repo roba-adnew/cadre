@@ -1058,7 +1058,12 @@ pub const SessionState = struct {
     /// titles (shell/git prompt strings) are ignored, so the last captured name
     /// sticks even while the shell repaints its own title between agent turns.
     fn setTitle(self: *SessionState, t: []const u8) !void {
-        const name = osc_title.claudeSessionName(t) orelse return;
+        try self.setName(osc_title.claudeSessionName(t) orelse return);
+    }
+
+    /// Store `name` as the agent's name (`title`), the one Cadre lists the
+    /// terminal by.
+    pub fn setName(self: *SessionState, name: []const u8) !void {
         if (self.title) |old| {
             if (std.mem.eql(u8, old, name)) return; // unchanged; avoid churn
         }
