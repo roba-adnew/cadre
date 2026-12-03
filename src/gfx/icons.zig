@@ -95,6 +95,21 @@ pub fn menu(renderer: *c.SDL_Renderer, rect: Rect, color: c.SDL_Color) void {
     for ([_]f32{ 0.24, 0.5, 0.76 }) |v| q.line(renderer, 0.16, v, 0.84, v, w, color);
 }
 
+/// A frame split evenly in four, "⊞": the grid's lines back to even spacing.
+pub fn evenGrid(renderer: *c.SDL_Renderer, rect: Rect, color: c.SDL_Color) void {
+    const q = Square.of(rect);
+    const w = q.stroke();
+    const lo: f32 = 0.16;
+    const hi: f32 = 0.84;
+    const half = w / (2 * q.s); // so the frame's strokes cover its corners
+    q.line(renderer, lo - half, lo, hi + half, lo, w, color);
+    q.line(renderer, lo - half, hi, hi + half, hi, w, color);
+    q.line(renderer, lo, lo, lo, hi, w, color);
+    q.line(renderer, hi, lo, hi, hi, w, color);
+    q.line(renderer, 0.5, lo, 0.5, hi, w, color);
+    q.line(renderer, lo, 0.5, hi, 0.5, w, color);
+}
+
 /// A shell prompt, ">_": typing into the terminal itself.
 pub fn prompt(renderer: *c.SDL_Renderer, rect: Rect, color: c.SDL_Color) void {
     const q = Square.of(rect);

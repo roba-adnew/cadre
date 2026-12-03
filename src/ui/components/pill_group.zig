@@ -51,9 +51,10 @@ const Reveal = struct {
     }
 };
 
-/// The top-right corner: a tray icon that, hovered, slides in the voice pill
-/// and a menu pill; the menu pill, hovered, slides the other pills (help,
-/// recent folders, worktree, hidden terminals) out from under it.
+/// The top-right corner: a tray icon that, hovered, slides in the voice pill,
+/// the even-lines pill (puts the grid's lines back to even spacing) and a
+/// menu pill; the menu pill, hovered, slides the other pills (help, recent
+/// folders, worktree, hidden terminals) out from under it.
 pub const PillGroupComponent = struct {
     allocator: std.mem.Allocator,
     help: *HelpOverlayComponent,
@@ -68,6 +69,11 @@ pub const PillGroupComponent = struct {
     menu: Reveal = .{},
     /// The menu pill's place in the strip (it never expands).
     menu_pill: ExpandingOverlay = ExpandingOverlay.init(0, pill_margin, pill_size, pill_size, 1),
+    /// The even-lines pill's place, between the voice and menu pills; there
+    /// only while the grid has lines (more than one tile).
+    even_pill: ExpandingOverlay = ExpandingOverlay.init(0, pill_margin, pill_size, pill_size, 1),
+    even_available: bool = false,
+    even_hovered: bool = false,
     /// How many pills the strip shows itself, and how many are behind the menu.
     top_slots: usize = 1,
     menu_slots: usize = 1,
@@ -150,6 +156,16 @@ pub const PillGroupComponent = struct {
         return self.menu_pill.rect(host.now_ms, host.window_w, host.window_h, host.ui_scale);
     }
 
+    fn evenRect(self: *const PillGroupComponent, host: *const types.UiHost) ?geom.Rect {
+        if (!self.even_available or self.strip.target == 0) return null;
+        return self.even_pill.rect(host.now_ms, host.window_w, host.window_h, host.ui_scale);
+    }
+
+    fn onEven(self: *const PillGroupComponent, host: *const types.UiHost, x: c_int, y: c_int) bool {
+        const r = self.evenRect(host) orelse return false;
+        return geom.containsPoint(r, x, y);
+    }
+
     /// The menu pill and the pills behind it; leaving it slides them back.
     fn menuBandRect(self: *const PillGroupComponent, host: *const types.UiHost) geom.Rect {
         var band = bandRect(host, self.top_slots + self.menu_slots);
@@ -172,7 +188,7 @@ pub const PillGroupComponent = struct {
             self.worktree.overlay.state != .Closed;
     }
 
-    fn handleEvent(self_ptr: *anyopaque, host: *const types.UiHost, event: *const c.SDL_Event, _: *types.UiActionQueue) bool {
+    fn handleEvent(self_ptr: *anyopaque, host: *const types.UiHost, event: *const c.SDL_Event, actions: *types.UiActionQueue) bool {
         const self: *PillGroupComponent = @ptrCast(@alignCast(self_ptr));
         switch (event.type) {
             c.SDL_EVENT_MOUSE_MOTION => {
@@ -182,6 +198,7 @@ pub const PillGroupComponent = struct {
                 self.strip_hovered = geom.containsPoint(self.stripRect(host), mx, my);
                 self.menu_hovered = self.strip.target > 0 and geom.containsPoint(self.menuRect(host), mx, my);
                 self.menu_band_hovered = geom.containsPoint(self.menuBandRect(host), mx, my);
+                self.even_hovered = self.onEven(host, mx, my);
                 if (self.tray_hovered or (self.strip.target > 0 and self.strip_hovered)) self.setStrip(1, host.now_ms);
                 if (self.menu_hovered) self.setMenu(1, host.now_ms);
                 return false;
@@ -197,12 +214,19 @@ pub const PillGroupComponent = struct {
                     self.setMenu(1, host.now_ms);
                     return true;
                 }
+                if (self.onEven(host, mx, my)) {
+                    actions.append(.ResetGridLines) catch |err| {
+                        std.log.scoped(.pill_group).warn("failed to queue the grid line reset: {}", .{err});
+                    };
+                    return true;
+                }
             },
             c.SDL_EVENT_WINDOW_MOUSE_LEAVE => {
                 self.tray_hovered = false;
                 self.strip_hovered = false;
                 self.menu_hovered = false;
                 self.menu_band_hovered = false;
+                self.even_hovered = false;
             },
             else => {},
         }
@@ -212,18 +236,24 @@ pub const PillGroupComponent = struct {
     fn hitTest(self_ptr: *anyopaque, host: *const types.UiHost, x: c_int, y: c_int) bool {
         const self: *PillGroupComponent = @ptrCast(@alignCast(self_ptr));
         if (self.strip.target == 0) return geom.containsPoint(trayHitRect(host), x, y);
-        return geom.containsPoint(self.menuRect(host), x, y);
+        return geom.containsPoint(self.menuRect(host), x, y) or self.onEven(host, x, y);
     }
 
     /// Pack the visible pills into consecutive slots (slot 0 = rightmost) so a
     /// hidden pill never leaves a gap: the voice pill (only when voice is
-    /// installed) and the menu pill, then behind the menu help (always),
+    /// installed), the even-lines pill (only when the grid has lines) and the
+    /// menu pill, then behind the menu help (always),
     /// recent folders (with history), worktree (on git) and the hidden
     /// indicator (when something is hidden).
     fn assignSlots(self: *PillGroupComponent, host: *const types.UiHost) void {
         var slot: usize = 0;
         if (host.voice_on != null) {
             self.voice.overlay.slot = slot;
+            slot += 1;
+        }
+        self.even_available = host.grid_cols * host.grid_rows > 1;
+        if (self.even_available) {
+            self.even_pill.slot = slot;
             slot += 1;
         }
         self.menu_pill.slot = slot;
@@ -305,6 +335,7 @@ pub const PillGroupComponent = struct {
         const strip = self.strip.at(host.now_ms);
         const behind_menu = strip * self.menu.at(host.now_ms);
         self.voice.overlay.shown = strip;
+        self.even_pill.shown = strip;
         self.menu_pill.shown = strip;
         self.help.overlay.shown = behind_menu;
         self.recent_folders.overlay.shown = behind_menu;
@@ -312,17 +343,16 @@ pub const PillGroupComponent = struct {
         self.hidden_indicator.overlay.shown = behind_menu;
     }
 
-    /// The menu pill: drawn as the other pills are, tinted while the pills
-    /// behind it are out.
-    fn renderMenuPill(self: *const PillGroupComponent, host: *const types.UiHost, renderer: *c.SDL_Renderer) void {
-        const rect = self.menuRect(host);
-        if (rect.x >= host.window_w) return;
+    /// A pill this group draws itself (the menu and even-lines pills), as
+    /// the other pills are drawn. Null when it is off the window.
+    fn pillFace(host: *const types.UiHost, renderer: *c.SDL_Renderer, rect: geom.Rect, tinted: bool) ?geom.Rect {
+        if (rect.x >= host.window_w) return null;
         const theme = host.theme;
         const radius: c_int = 8;
         const fill = theme.surface(2);
         _ = c.SDL_SetRenderDrawColor(renderer, fill.r, fill.g, fill.b, 245);
         primitives.fillRoundedRect(renderer, rect, radius);
-        if (self.menu_hovered or self.menu.target > 0) {
+        if (tinted) {
             const tint = theme.hoverOverlay();
             _ = c.SDL_SetRenderDrawColor(renderer, tint.r, tint.g, tint.b, tint.a);
             primitives.fillRoundedRect(renderer, rect, radius);
@@ -330,7 +360,20 @@ pub const PillGroupComponent = struct {
         _ = c.SDL_SetRenderDrawColor(renderer, theme.accent.r, theme.accent.g, theme.accent.b, 255);
         primitives.drawRoundedBorder(renderer, rect, radius);
         const inset = @divFloor(rect.w, 5);
-        icons.menu(renderer, .{ .x = rect.x + inset, .y = rect.y + inset, .w = rect.w - 2 * inset, .h = rect.h - 2 * inset }, theme.foreground);
+        return .{ .x = rect.x + inset, .y = rect.y + inset, .w = rect.w - 2 * inset, .h = rect.h - 2 * inset };
+    }
+
+    /// The menu pill, tinted while the pills behind it are out, and the
+    /// even-lines pill.
+    fn renderOwnPills(self: *const PillGroupComponent, host: *const types.UiHost, renderer: *c.SDL_Renderer) void {
+        if (pillFace(host, renderer, self.menuRect(host), self.menu_hovered or self.menu.target > 0)) |icon| {
+            icons.menu(renderer, icon, host.theme.foreground);
+        }
+        if (!self.even_available) return;
+        const even = self.even_pill.rect(host.now_ms, host.window_w, host.window_h, host.ui_scale);
+        if (pillFace(host, renderer, even, self.even_hovered)) |icon| {
+            icons.evenGrid(renderer, icon, host.theme.foreground);
+        }
     }
 
     /// Cadre Dispatch's toolbar icon, the app icon cut down to a glyph: a
@@ -341,7 +384,7 @@ pub const PillGroupComponent = struct {
         const self: *PillGroupComponent = @ptrCast(@alignCast(self_ptr));
         defer self.first_frame.markDrawn();
         _ = c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND);
-        self.renderMenuPill(host, renderer);
+        self.renderOwnPills(host, renderer);
         const alpha_f = 1.0 - self.strip.at(host.now_ms);
         if (alpha_f <= 0.01) return;
         const alpha: u8 = @intFromFloat(alpha_f * 255.0);
@@ -553,4 +596,67 @@ test "the menu pill slides out the pills behind it until the pointer leaves them
     move(&group, &host, &ev, &queue, voice.overlay.rect(host.now_ms, host.window_w, host.window_h, 1.0));
     try std.testing.expectEqual(@as(f32, 1), group.strip.target);
     try std.testing.expectEqual(@as(f32, 0), group.menu.target);
+}
+
+test "the even-lines pill sits between the voice and menu pills and resets the grid's lines" {
+    const alloc = std.testing.allocator;
+    var help = HelpOverlayComponent{ .allocator = alloc };
+    var recent = RecentFoldersOverlayComponent{ .allocator = alloc };
+    var worktree = WorktreeOverlayComponent{ .allocator = alloc };
+    var hidden = HiddenIndicatorComponent{ .allocator = alloc, .switcher = undefined };
+    var voice = VoicePillComponent{ .allocator = alloc };
+    var group = PillGroupComponent{ .allocator = alloc, .help = &help, .recent_folders = &recent, .worktree = &worktree, .hidden_indicator = &hidden, .voice = &voice };
+    var queue = types.UiActionQueue.init(alloc);
+    defer queue.deinit();
+    const theme = colors.Theme.default();
+    var host = types.UiHost{
+        .now_ms = 0,
+        .window_w = 1200,
+        .window_h = 800,
+        .ui_scale = 1.0,
+        .grid_cols = 3,
+        .grid_rows = 2,
+        .term_cols = 80,
+        .term_rows = 24,
+        .view_mode = .Grid,
+        .focused_session = 0,
+        .focused_cwd = null,
+        .focused_has_foreground_process = false,
+        .sessions = &.{},
+        .theme = &theme,
+        .voice_on = true,
+    };
+    var ev = std.mem.zeroes(c.SDL_Event);
+    ev.motion.type = c.SDL_EVENT_MOUSE_MOTION;
+    const tray = PillGroupComponent.trayRect(&host);
+    ev.motion.x = @floatFromInt(tray.x + 2);
+    ev.motion.y = @floatFromInt(tray.y + 2);
+    _ = PillGroupComponent.handleEvent(&group, &host, &ev, &queue);
+    PillGroupComponent.update(&group, &host, &queue);
+    host.now_ms = 1000;
+    PillGroupComponent.update(&group, &host, &queue);
+
+    // Shown on the tray's hover, no menu needed: voice, then it, then the menu.
+    try std.testing.expectEqual(@as(usize, 0), voice.overlay.slot);
+    try std.testing.expectEqual(@as(usize, 1), group.even_pill.slot);
+    try std.testing.expectEqual(@as(usize, 2), group.menu_pill.slot);
+    const even = group.evenRect(&host) orelse return error.TestExpectedPill;
+    try std.testing.expect(even.x + even.w <= host.window_w);
+    try std.testing.expect(even.x > group.menuRect(&host).x);
+
+    var press = std.mem.zeroes(c.SDL_Event);
+    press.button.type = c.SDL_EVENT_MOUSE_BUTTON_DOWN;
+    press.button.button = c.SDL_BUTTON_LEFT;
+    press.button.x = @floatFromInt(even.x + @divFloor(even.w, 2));
+    press.button.y = @floatFromInt(even.y + @divFloor(even.h, 2));
+    try std.testing.expect(PillGroupComponent.handleEvent(&group, &host, &press, &queue));
+    const action = queue.pop() orelse return error.TestExpectedAction;
+    try std.testing.expect(action == .ResetGridLines);
+
+    // One tile has no lines: no pill, and the menu moves up next to voice.
+    host.grid_cols = 1;
+    host.grid_rows = 1;
+    PillGroupComponent.update(&group, &host, &queue);
+    try std.testing.expect(group.evenRect(&host) == null);
+    try std.testing.expectEqual(@as(usize, 1), group.menu_pill.slot);
 }
