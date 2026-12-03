@@ -2,6 +2,7 @@ const std = @import("std");
 const app_state = @import("app_state.zig");
 const c = @import("../c.zig");
 const font_mod = @import("../font.zig");
+const GridLines = @import("grid_layout.zig").GridLines;
 const ghostty_vt = @import("ghostty-vt");
 const pty_mod = @import("../pty.zig");
 const renderer_mod = @import("../render/renderer.zig");
@@ -75,21 +76,15 @@ pub fn calculateHoveredSession(
     mouse_x: c_int,
     mouse_y: c_int,
     anim_state: *const AnimationState,
-    cell_width_pixels: c_int,
-    cell_height_pixels: c_int,
+    lines: *const GridLines,
     render_width: c_int,
     render_height: c_int,
-    grid_cols: usize,
-    grid_rows: usize,
 ) ?usize {
     return switch (anim_state.mode) {
         .Grid, .GridResizing => {
             if (mouse_x < 0 or mouse_x >= render_width or
                 mouse_y < 0 or mouse_y >= render_height) return null;
-
-            const grid_col_idx: usize = @min(@as(usize, @intCast(@divFloor(mouse_x, cell_width_pixels))), grid_cols - 1);
-            const grid_row_idx: usize = @min(@as(usize, @intCast(@divFloor(mouse_y, cell_height_pixels))), grid_rows - 1);
-            return grid_row_idx * grid_cols + grid_col_idx;
+            return lines.tileAt(mouse_x, mouse_y);
         },
         .Full, .PanningLeft, .PanningRight, .PanningUp, .PanningDown => anim_state.focused_session,
         .Expanding, .Collapsing => {

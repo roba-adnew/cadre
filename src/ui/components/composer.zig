@@ -181,24 +181,24 @@ pub fn shouldShow(host: *const types.UiHost) bool {
 /// tile. Null when the tile is too small to hold the box with room to spare.
 pub fn dockArea(host: *const types.UiHost) ?Rect {
     if (host.view_mode != .Grid) return .{ .x = 0, .y = 0, .w = host.window_w, .h = host.window_h };
-    if (host.grid_cols == 0 or !tileFitsBox(host)) return null;
-    const row: c_int = @intCast(host.focused_session / host.grid_cols);
-    const col: c_int = @intCast(host.focused_session % host.grid_cols);
+    if (host.grid_cols == 0 or !tileFitsBox(host, host.focused_session)) return null;
+    const tile = host.lines.tileRect(host.focused_session);
     const border = dpi.scale(renderer_mod.grid_border_thickness, host.ui_scale);
     return .{
-        .x = col * host.cell_w + border,
-        .y = row * host.cell_h + border,
-        .w = host.cell_w - border * 2,
-        .h = host.cell_h - border * 2,
+        .x = tile.x + border,
+        .y = tile.y + border,
+        .w = tile.w - border * 2,
+        .h = tile.h - border * 2,
     };
 }
 
-/// Grid tiles all share one size; a box (plus a few terminal rows) only makes
-/// sense when a tile has room for it.
-fn tileFitsBox(host: *const types.UiHost) bool {
+/// A box (plus a few terminal rows) only makes sense when grid tile `i` has
+/// room for it.
+fn tileFitsBox(host: *const types.UiHost, i: usize) bool {
+    const tile = host.lines.tileRect(i);
     const border = dpi.scale(renderer_mod.grid_border_thickness, host.ui_scale);
-    return host.cell_w - border * 2 > 0 and
-        host.cell_h - border * 2 >= dpi.scale(min_height_pt, host.ui_scale) * 3;
+    return tile.w - border * 2 > 0 and
+        tile.h - border * 2 >= dpi.scale(min_height_pt, host.ui_scale) * 3;
 }
 
 pub const LiveBox = struct { session: usize, h: c_int };
@@ -210,7 +210,7 @@ pub const LiveBox = struct { session: usize, h: c_int };
 pub fn tileBoxPx(host: *const types.UiHost, i: usize, live: ?LiveBox) c_int {
     if (i >= host.sessions.len) return 0;
     const info = host.sessions[i];
-    if (!info.spawned or info.dead or !info.claude_live or !tileFitsBox(host)) return 0;
+    if (!info.spawned or info.dead or !info.claude_live or !tileFitsBox(host, i)) return 0;
     if (live) |box| {
         if (box.session == i) return box.h;
     }
@@ -238,7 +238,7 @@ pub fn boxTop(term_bottom: c_int, term_h: c_int, docked_y: c_int, ui_scale: f32)
 /// Grid tile `i`'s box (`h` tall) under its terminal's last row.
 pub fn tileBoxRect(host: *const types.UiHost, i: usize, h: c_int) Rect {
     var r = tileStrip(host, i, h);
-    const top: c_int = @as(c_int, @intCast(i / host.grid_cols)) * host.cell_h;
+    const top = host.lines.tileRect(i).y;
     const pad = dpi.scale(renderer_mod.terminal_padding, host.ui_scale);
     const term_h = host.sessions[i].term_h_px;
     r.y = boxTop(top + pad + term_h, term_h, r.y, host.ui_scale);
@@ -258,12 +258,11 @@ pub fn placeBox(host: *const types.UiHost, box: Rect) Rect {
 /// Bottom strip of grid tile `i` with height `h` (inside the tile border).
 fn tileStrip(host: *const types.UiHost, i: usize, h: c_int) Rect {
     const border = dpi.scale(renderer_mod.grid_border_thickness, host.ui_scale);
-    const row: c_int = @intCast(i / host.grid_cols);
-    const col: c_int = @intCast(i % host.grid_cols);
+    const tile = host.lines.tileRect(i);
     return .{
-        .x = col * host.cell_w + border,
-        .y = row * host.cell_h + host.cell_h - border - h,
-        .w = host.cell_w - border * 2,
+        .x = tile.x + border,
+        .y = tile.y + tile.h - border - h,
+        .w = tile.w - border * 2,
         .h = h,
     };
 }
@@ -292,15 +291,14 @@ pub fn surfaceOf(host: *const types.UiHost, i: usize) ?Surface {
     }
     const font = host.grid_font;
     if (font.cell_w <= 0 or font.cell_h <= 0 or host.grid_cols == 0) return null;
-    const tile_x = @as(c_int, @intCast(i % host.grid_cols)) * host.cell_w;
-    const tile_y = @as(c_int, @intCast(i / host.grid_cols)) * host.cell_h;
+    const tile = host.lines.tileRect(i);
     return .{
-        .x = tile_x + pad,
-        .y = tile_y + pad,
-        .bottom = tile_y + host.cell_h - dpi.scale(renderer_mod.grid_border_thickness, host.ui_scale),
+        .x = tile.x + pad,
+        .y = tile.y + pad,
+        .bottom = tile.y + tile.h - dpi.scale(renderer_mod.grid_border_thickness, host.ui_scale),
         .font = font,
-        .cols = @divFloor(host.cell_w - pad * 2, font.cell_w),
-        .rows = @divFloor(host.cell_h - pad * 2, font.cell_h),
+        .cols = @divFloor(tile.w - pad * 2, font.cell_w),
+        .rows = @divFloor(tile.h - pad * 2, font.cell_h),
     };
 }
 
@@ -1365,8 +1363,7 @@ fn testHost(sessions: []types.SessionUiInfo) types.UiHost {
         .ui_scale = 1.0,
         .grid_cols = 2,
         .grid_rows = 1,
-        .cell_w = 400,
-        .cell_h = 600,
+        .lines = types.GridLines.equal(2, 1, 800, 600),
         .term_cols = 80,
         .term_rows = 24,
         .view_mode = .Full,
@@ -1411,7 +1408,7 @@ test "tileBoxPx: live box on its tile, a strip on other Claude tiles, nothing on
     var host = testHost(&sessions);
     host.view_mode = .Grid;
     host.grid_cols = 3;
-    host.cell_w = 260;
+    host.lines = types.GridLines.equal(3, 1, 780, 600);
     const live = LiveBox{ .session = 0, .h = 80 }; // the live box is up on tile 0
     try testing.expectEqual(@as(c_int, 80), tileBoxPx(&host, 0, live));
     try testing.expectEqual(@as(c_int, min_height_pt), tileBoxPx(&host, 1, live));
@@ -1420,7 +1417,7 @@ test "tileBoxPx: live box on its tile, a strip on other Claude tiles, nothing on
     // The PTY gives up the box and the gap above it.
     try testing.expectEqual(@as(c_int, 80 + status_gap_pt), tileReservePx(&host, 0, live));
     try testing.expectEqual(@as(c_int, 0), tileReservePx(&host, 2, live));
-    host.cell_h = 90; // too small for a box
+    host.lines = types.GridLines.equal(3, 1, 780, 90); // too small for a box
     try testing.expectEqual(@as(c_int, 0), tileBoxPx(&host, 1, live));
     try testing.expect(dockArea(&host) == null);
 }
@@ -1512,8 +1509,7 @@ test "on a grid tile the box sits on that tile's rows, in the grid font" {
     host.view_mode = .Grid;
     host.grid_cols = 2;
     host.grid_rows = 2;
-    host.cell_w = 400;
-    host.cell_h = 300;
+    host.lines = types.GridLines.equal(2, 2, 800, 600);
     host.grid_font = .{ .cell_w = 5, .cell_h = 10, .px = 8, .ascent = 8 };
     const pad = renderer_mod.terminal_padding;
     const border = renderer_mod.grid_border_thickness;
@@ -1816,8 +1812,7 @@ test "the box is found by its place among the rows on show, and docks only if ne
     var host = testHost(&sessions);
     host.view_mode = .Grid;
     host.grid_cols = 2;
-    host.cell_w = 400;
-    host.cell_h = 600;
+    host.lines = types.GridLines.equal(2, 1, 800, 600);
     host.grid_font = .{ .cell_w = 5, .cell_h = 10, .px = 8, .ascent = 8 };
     var composer = ComposerComponent{ .allocator = testing.allocator, .window = undefined, .root = undefined, .view = null };
     const rows = (surfaceOf(&host, 0) orelse return error.TestUnexpectedResult).rows;
@@ -1893,8 +1888,7 @@ test "shouldShow for a live Claude pane in full view or on its grid tile" {
         .ui_scale = 1.0,
         .grid_cols = 1,
         .grid_rows = 1,
-        .cell_w = 8,
-        .cell_h = 16,
+        .lines = types.GridLines.equal(1, 1, 8, 16),
         .term_cols = 80,
         .term_rows = 24,
         .view_mode = .Full,

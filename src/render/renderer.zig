@@ -104,8 +104,8 @@ pub fn render(
     render_cache: *RenderCache,
     sessions: []const *SessionState,
     views: []SessionViewState,
-    cell_width_pixels: c_int,
-    cell_height_pixels: c_int,
+    /// Where every grid tile is.
+    lines: *const grid_layout.GridLines,
     grid_cols: usize,
     grid_rows: usize,
     anim_state: *const AnimationState,
@@ -164,15 +164,7 @@ pub fn render(
 
                     if (is_waving != (pass == 1)) continue;
 
-                    const grid_row: c_int = @intCast(i / grid_cols);
-                    const grid_col: c_int = @intCast(i % grid_cols);
-
-                    const cell_rect = Rect{
-                        .x = grid_col * cell_width_pixels,
-                        .y = grid_row * cell_height_pixels,
-                        .w = cell_width_pixels,
-                        .h = cell_height_pixels,
-                    };
+                    const cell_rect = lines.tileRect(i);
 
                     const entry = render_cache.entry(i);
                     const session_dims = sessionTermDims(session, term_cols, term_rows);
@@ -262,15 +254,7 @@ pub fn render(
                 const session = sessions[i];
                 if (i != anim_state.focused_session) {
                     if (!session.isVisible()) continue;
-                    const grid_row: c_int = @intCast(i / grid_cols);
-                    const grid_col: c_int = @intCast(i % grid_cols);
-
-                    const cell_rect = Rect{
-                        .x = grid_col * cell_width_pixels,
-                        .y = grid_row * cell_height_pixels,
-                        .w = cell_width_pixels,
-                        .h = cell_height_pixels,
-                    };
+                    const cell_rect = lines.tileRect(i);
 
                     const entry = render_cache.entry(i);
                     const session_dims = sessionTermDims(session, term_cols, term_rows);
@@ -290,29 +274,8 @@ pub fn render(
                 if (!session.isVisible()) continue;
 
                 // Get animated rect from GridLayout if available
-                const cell_rect: Rect = if (grid) |g| blk: {
-                    if (g.getAnimatedRect(i, current_time)) |animated_rect| {
-                        break :blk animated_rect;
-                    }
-                    // New session or no animation - use final position
-                    const pos = g.indexToPosition(i);
-                    break :blk Rect{
-                        .x = @as(c_int, @intCast(pos.col)) * cell_width_pixels,
-                        .y = @as(c_int, @intCast(pos.row)) * cell_height_pixels,
-                        .w = cell_width_pixels,
-                        .h = cell_height_pixels,
-                    };
-                } else blk: {
-                    // Fallback: calculate position from index
-                    const grid_row: c_int = @intCast(i / grid_cols);
-                    const grid_col: c_int = @intCast(i % grid_cols);
-                    break :blk Rect{
-                        .x = grid_col * cell_width_pixels,
-                        .y = grid_row * cell_height_pixels,
-                        .w = cell_width_pixels,
-                        .h = cell_height_pixels,
-                    };
-                };
+                // Mid-slide rect from GridLayout; a new session (no animation) is at its final place.
+                const cell_rect: Rect = if (grid) |g| g.getAnimatedRect(i, current_time) orelse lines.tileRect(i) else lines.tileRect(i);
 
                 const entry = render_cache.entry(i);
                 const session_dims = sessionTermDims(session, term_cols, term_rows);
@@ -323,27 +286,8 @@ pub fn render(
             for (sessions, 0..) |session, i| {
                 if (!session.isVisible()) continue;
 
-                const cell_rect: Rect = if (grid) |g| blk: {
-                    if (g.getAnimatedRect(i, current_time)) |animated_rect| {
-                        break :blk animated_rect;
-                    }
-                    const pos = g.indexToPosition(i);
-                    break :blk Rect{
-                        .x = @as(c_int, @intCast(pos.col)) * cell_width_pixels,
-                        .y = @as(c_int, @intCast(pos.row)) * cell_height_pixels,
-                        .w = cell_width_pixels,
-                        .h = cell_height_pixels,
-                    };
-                } else blk: {
-                    const grid_row: c_int = @intCast(i / grid_cols);
-                    const grid_col: c_int = @intCast(i % grid_cols);
-                    break :blk Rect{
-                        .x = grid_col * cell_width_pixels,
-                        .y = grid_row * cell_height_pixels,
-                        .w = cell_width_pixels,
-                        .h = cell_height_pixels,
-                    };
-                };
+                // Mid-slide rect from GridLayout; a new session (no animation) is at its final place.
+                const cell_rect: Rect = if (grid) |g| g.getAnimatedRect(i, current_time) orelse lines.tileRect(i) else lines.tileRect(i);
 
                 renderSessionOverlays(renderer, session, &views[i], cell_rect, i == anim_state.focused_session, true, current_time, true, theme, ui_scale);
             }
@@ -361,12 +305,7 @@ pub fn render(
         switch (anim_state.mode) {
             .Grid, .GridResizing => for (sessions[0..grid_slots_to_render], 0..) |session, i| {
                 if (!session.isVisible()) continue;
-                drawInactiveBorder(renderer, .{
-                    .x = @as(c_int, @intCast(i % grid_cols)) * cell_width_pixels,
-                    .y = @as(c_int, @intCast(i / grid_cols)) * cell_height_pixels,
-                    .w = cell_width_pixels,
-                    .h = cell_height_pixels,
-                }, color, ui_scale);
+                drawInactiveBorder(renderer, lines.tileRect(i), color, ui_scale);
             },
             else => drawInactiveBorder(renderer, .{ .x = 0, .y = 0, .w = window_width, .h = window_height }, color, ui_scale),
         }

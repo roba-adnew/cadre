@@ -1708,7 +1708,7 @@ const App = struct {
             };
             if (src.anim_state.mode == .Full) {
                 if (self.animations_enabled) {
-                    grid_nav.startCollapseToGrid(&src.anim_state, now, src.cell_width_pixels, src.cell_height_pixels, src.render_width, src.render_height, src.grid.cols);
+                    grid_nav.startCollapseToGrid(&src.anim_state, now, &src.gridLines(), src.render_width, src.render_height);
                 } else {
                     src.anim_state.mode = .Grid;
                 }
@@ -1751,17 +1751,13 @@ const App = struct {
         dst.anim_state.focused_session = new_idx;
         dst.session_interaction_component.clearSelection(new_idx);
         if (visible <= 1) {
-            dst.grid.cols = 1;
-            dst.grid.rows = 1;
+            dst.grid.setShape(1, 1);
             dst.anim_state.mode = .Full;
         } else {
             const dims = GridLayout.calculateDimensions(visible);
-            dst.grid.cols = dims.cols;
-            dst.grid.rows = dims.rows;
+            dst.grid.setShape(dims.cols, dims.rows);
             dst.anim_state.mode = .Grid;
         }
-        dst.cell_width_pixels = @divFloor(dst.render_width, @as(c_int, @intCast(dst.grid.cols)));
-        dst.cell_height_pixels = @divFloor(dst.render_height, @as(c_int, @intCast(dst.grid.rows)));
         dst.applyTerminalLayout();
         self.persistence_dirty = true;
         log.info("moved session persist_index={d} from window {d} slot {d} to window {d} slot {d}", .{ moving.persist_index, src.window_id, src_idx, dst.window_id, new_idx });
@@ -1832,10 +1828,7 @@ const App = struct {
             windowRect(window),
             window.scale_x,
             window.scale_y,
-            window.cell_width_pixels,
-            window.cell_height_pixels,
-            window.grid.cols,
-            window.grid.rows,
+            &window.gridLines(),
             countVisibleSessions(window.sessions),
         );
     }
@@ -2104,20 +2097,14 @@ pub fn dropSlotForPoint(
     rect: WindowRect,
     scale_x: f32,
     scale_y: f32,
-    cell_w: c_int,
-    cell_h: c_int,
-    cols: usize,
-    rows: usize,
+    lines: *const grid_layout.GridLines,
     visible: usize,
 ) ?usize {
     if (!rectContains(rect, screen_x, screen_y)) return null;
     if (visible <= 1) return 0;
-    if (cell_w <= 0 or cell_h <= 0 or cols == 0 or rows == 0) return null;
     const px: c_int = @intFromFloat(@as(f32, @floatFromInt(screen_x - rect.x)) * scale_x);
     const py: c_int = @intFromFloat(@as(f32, @floatFromInt(screen_y - rect.y)) * scale_y);
-    const col: usize = @min(@as(usize, @intCast(@divFloor(px, cell_w))), cols - 1);
-    const row: usize = @min(@as(usize, @intCast(@divFloor(py, cell_h))), rows - 1);
-    const slot: usize = row * cols + col;
+    const slot = lines.tileAt(px, py);
     return if (slot < visible) slot else null;
 }
 
@@ -2220,8 +2207,6 @@ const Window = struct {
     window_y: c_int,
     full_cols: u16,
     full_rows: u16,
-    cell_width_pixels: c_int,
-    cell_height_pixels: c_int,
     /// Grid slots: pool-owned sessions (see App.pool), never freed here.
     sessions: []*SessionState,
     window_id: c.SDL_WindowID,
@@ -2301,8 +2286,7 @@ const Window = struct {
         };
         const initial_terminal_count: usize = if (initial_visible_count > 0) initial_visible_count else 1;
         const initial_dims = GridLayout.calculateDimensions(initial_terminal_count);
-        self.grid.cols = initial_dims.cols;
-        self.grid.rows = initial_dims.rows;
+        self.grid.setShape(initial_dims.cols, initial_dims.rows);
 
         const window_pos = if (geometry.x >= 0 and geometry.y >= 0)
             platform.WindowPosition{ .x = geometry.x, .y = geometry.y }
@@ -2369,9 +2353,6 @@ const Window = struct {
 
         std.debug.print("Grid cell terminal size: {d}x{d}; full size: {d}x{d}\n", .{ initial_sizes.grid.cols, initial_sizes.grid.rows, self.full_cols, self.full_rows });
         std.debug.print("Starting with {d}x{d} grid: {s}\n", .{ self.grid.cols, self.grid.rows, app.shell_path });
-
-        self.cell_width_pixels = @divFloor(self.render_width, @as(c_int, @intCast(self.grid.cols)));
-        self.cell_height_pixels = @divFloor(self.render_height, @as(c_int, @intCast(self.grid.rows)));
 
         const terminal_padding = dpi.scale(renderer_mod.terminal_padding, self.ui_scale);
         const usable_width = @max(0, self.render_width - terminal_padding * 2);
@@ -2683,6 +2664,11 @@ const Window = struct {
     fn computeTerminalSizes(self: *Window) layout.Sizes {
         const full_render_height = @max(0, self.render_height - self.composer_height);
         return layout.calculateTerminalSizes(&self.font, self.render_width, self.render_height, full_render_height, self.grid_font.cell_width, self.grid_font.cell_height, self.grid.cols, self.grid.rows, self.ui_scale);
+    }
+
+    /// Where every grid tile is.
+    fn gridLines(self: *const Window) grid_layout.GridLines {
+        return self.grid.lines(self.render_width, self.render_height);
     }
 
     /// The grid font's metrics, for UI drawn onto a grid tile's rows.
@@ -3027,15 +3013,13 @@ const Window = struct {
         if (self.app.animations_enabled) {
             self.grid.startResize(plan.cols, plan.rows, now, self.render_width, self.render_height, moves.items) catch |err| {
                 log.warn("failed to start spawn grid resize: {}", .{err});
-                self.grid.cols = plan.cols;
-                self.grid.rows = plan.rows;
+                self.grid.setShape(plan.cols, plan.rows);
             };
             if (self.grid.is_resizing) {
                 self.anim_state.mode = .GridResizing;
             }
         } else {
-            self.grid.cols = plan.cols;
-            self.grid.rows = plan.rows;
+            self.grid.setShape(plan.cols, plan.rows);
         }
     }
 
@@ -3048,8 +3032,6 @@ const Window = struct {
         self.anim_state.previous_session = self.anim_state.focused_session;
         self.anim_state.focused_session = slot_index;
 
-        self.cell_width_pixels = @divFloor(self.render_width, @as(c_int, @intCast(self.grid.cols)));
-        self.cell_height_pixels = @divFloor(self.render_height, @as(c_int, @intCast(self.grid.rows)));
         self.applyTerminalLayout();
     }
 
@@ -3144,8 +3126,7 @@ const Window = struct {
             if (self.grid.is_resizing) self.anim_state.mode = .GridResizing;
             return;
         }
-        self.grid.cols = plan.cols;
-        self.grid.rows = plan.rows;
+        self.grid.setShape(plan.cols, plan.rows);
     }
 
     /// Close the terminal in `idx`, reclaim its grid slot, and relayout/animate the
@@ -3163,7 +3144,7 @@ const Window = struct {
 
         if (self.anim_state.mode == .Full and self.anim_state.focused_session == idx) {
             if (app.animations_enabled) {
-                grid_nav.startCollapseToGrid(&self.anim_state, now, self.cell_width_pixels, self.cell_height_pixels, self.render_width, self.render_height, self.grid.cols);
+                grid_nav.startCollapseToGrid(&self.anim_state, now, &self.gridLines(), self.render_width, self.render_height);
             } else {
                 self.anim_state.mode = .Grid;
             }
@@ -3287,8 +3268,7 @@ const Window = struct {
             // exist: leave it empty so the caller closes it instead of
             // respawning a shell nobody asked for (drag-out / move-out path).
             self.anim_state.focused_session = 0;
-            self.grid.cols = 1;
-            self.grid.rows = 1;
+            self.grid.setShape(1, 1);
             self.anim_state.mode = .Full;
         } else if (remaining_count == 0) {
             // Re-spawn a fresh terminal in slot 0
@@ -3296,18 +3276,12 @@ const Window = struct {
                 std.debug.print("Failed to respawn terminal: {}\n", .{err});
             };
             self.anim_state.focused_session = 0;
-            self.grid.cols = 1;
-            self.grid.rows = 1;
-            self.cell_width_pixels = self.render_width;
-            self.cell_height_pixels = self.render_height;
+            self.grid.setShape(1, 1);
             self.anim_state.mode = .Full;
             self.applyTerminalLayout();
         } else if (remaining_count == 1) {
             // Only 1 terminal remains - go directly to Full mode, no resize animation
-            self.grid.cols = 1;
-            self.grid.rows = 1;
-            self.cell_width_pixels = self.render_width;
-            self.cell_height_pixels = self.render_height;
+            self.grid.setShape(1, 1);
             if (!sessions[self.anim_state.focused_session].isVisible()) {
                 for (sessions, 0..) |s, i| {
                     if (s.isVisible()) {
@@ -3338,24 +3312,18 @@ const Window = struct {
                                 };
                                 self.anim_state.mode = .GridResizing;
                             } else {
-                                self.grid.cols = new_dims.cols;
-                                self.grid.rows = new_dims.rows;
+                                self.grid.setShape(new_dims.cols, new_dims.rows);
                             }
                         } else {
-                            self.grid.cols = new_dims.cols;
-                            self.grid.rows = new_dims.rows;
+                            self.grid.setShape(new_dims.cols, new_dims.rows);
                         }
                     } else {
-                        self.grid.cols = new_dims.cols;
-                        self.grid.rows = new_dims.rows;
+                        self.grid.setShape(new_dims.cols, new_dims.rows);
                     }
                 } else {
-                    self.grid.cols = new_dims.cols;
-                    self.grid.rows = new_dims.rows;
+                    self.grid.setShape(new_dims.cols, new_dims.rows);
                 }
 
-                self.cell_width_pixels = @divFloor(self.render_width, @as(c_int, @intCast(self.grid.cols)));
-                self.cell_height_pixels = @divFloor(self.render_height, @as(c_int, @intCast(self.grid.rows)));
                 self.applyTerminalLayout();
 
                 if (!sessions[self.anim_state.focused_session].isVisible()) {
@@ -3438,10 +3406,7 @@ const Window = struct {
             compactSessions(sessions, self.session_interaction_component.viewSlice(), &self.render_cache, &self.anim_state);
         }
         const new_dims = GridLayout.calculateDimensions(countVisibleSessions(sessions));
-        self.grid.cols = new_dims.cols;
-        self.grid.rows = new_dims.rows;
-        self.cell_width_pixels = @divFloor(self.render_width, @as(c_int, @intCast(self.grid.cols)));
-        self.cell_height_pixels = @divFloor(self.render_height, @as(c_int, @intCast(self.grid.rows)));
+        self.grid.setShape(new_dims.cols, new_dims.rows);
         self.anim_state.mode = .Grid;
         if (findSessionIndexById(sessions, reveal_id)) |new_idx| {
             self.anim_state.focused_session = new_idx;
@@ -3556,8 +3521,7 @@ const Window = struct {
             self.render_width,
             self.render_height,
             self.ui_scale,
-            self.cell_width_pixels,
-            self.cell_height_pixels,
+            self.gridLines(),
             self.gridFont(),
             self.fullFont(),
             self.grid.cols,
@@ -3616,8 +3580,6 @@ const Window = struct {
                     reloadFontsForScaleChange,
                     applyResizeForScaleChange,
                 );
-                self.cell_width_pixels = @divFloor(self.render_width, @as(c_int, @intCast(self.grid.cols)));
-                self.cell_height_pixels = @divFloor(self.render_height, @as(c_int, @intCast(self.grid.rows)));
 
                 std.debug.print("Window resized to: {d}x{d} (render {d}x{d}), terminal size: {d}x{d}\n", .{ self.window_width_points, self.window_height_points, self.render_width, self.render_height, self.full_cols, self.full_rows });
 
@@ -3691,12 +3653,9 @@ const Window = struct {
                     mouse_x,
                     mouse_y,
                     &self.anim_state,
-                    self.cell_width_pixels,
-                    self.cell_height_pixels,
+                    &self.gridLines(),
                     self.render_width,
                     self.render_height,
-                    self.grid.cols,
-                    self.grid.rows,
                 ) orelse return;
 
                 var session = sessions[hovered_session];
@@ -3744,19 +3703,12 @@ const Window = struct {
                     if (app.config.ui.show_hotkey_feedback) self.ui.showHotkey("⌘⎋", now);
                     if (self.anim_state.mode == .Full and countSpawnedSessions(sessions) > 1) {
                         if (app.animations_enabled) {
-                            grid_nav.startCollapseToGrid(&self.anim_state, now, self.cell_width_pixels, self.cell_height_pixels, self.render_width, self.render_height, self.grid.cols);
+                            grid_nav.startCollapseToGrid(&self.anim_state, now, &self.gridLines(), self.render_width, self.render_height);
                         } else {
-                            const grid_row: c_int = @intCast(self.anim_state.focused_session / self.grid.cols);
-                            const grid_col: c_int = @intCast(self.anim_state.focused_session % self.grid.cols);
                             self.anim_state.mode = .Grid;
                             self.anim_state.start_time = now;
                             self.anim_state.start_rect = Rect{ .x = 0, .y = 0, .w = self.render_width, .h = self.render_height };
-                            self.anim_state.target_rect = Rect{
-                                .x = grid_col * self.cell_width_pixels,
-                                .y = grid_row * self.cell_height_pixels,
-                                .w = self.cell_width_pixels,
-                                .h = self.cell_height_pixels,
-                            };
+                            self.anim_state.target_rect = self.gridLines().tileRect(self.anim_state.focused_session);
                         }
                     }
                     return;
@@ -3994,8 +3946,7 @@ const Window = struct {
                             };
                             self.anim_state.mode = .GridResizing;
                         } else {
-                            self.grid.cols = new_dims.cols;
-                            self.grid.rows = new_dims.rows;
+                            self.grid.setShape(new_dims.cols, new_dims.rows);
                         }
 
                         // Spawn new terminal
@@ -4003,8 +3954,6 @@ const Window = struct {
                         self.session_interaction_component.setAttention(new_idx, false, now);
 
                         // Update cell dimensions for new grid
-                        self.cell_width_pixels = @divFloor(self.render_width, @as(c_int, @intCast(self.grid.cols)));
-                        self.cell_height_pixels = @divFloor(self.render_height, @as(c_int, @intCast(self.grid.rows)));
                         self.applyTerminalLayout();
 
                         self.session_interaction_component.clearSelection(self.anim_state.focused_session);
@@ -4057,14 +4006,7 @@ const Window = struct {
                         self.session_interaction_component.acknowledgeAttention(idx);
                         self.session_interaction_component.setAttention(idx, false, now);
 
-                        const grid_row: c_int = @intCast(idx / self.grid.cols);
-                        const grid_col: c_int = @intCast(idx % self.grid.cols);
-                        const start_rect = Rect{
-                            .x = grid_col * self.cell_width_pixels,
-                            .y = grid_row * self.cell_height_pixels,
-                            .w = self.cell_width_pixels,
-                            .h = self.cell_height_pixels,
-                        };
+                        const start_rect = self.gridLines().tileRect(idx);
                         const target_rect = Rect{ .x = 0, .y = 0, .w = self.render_width, .h = self.render_height };
 
                         self.anim_state.focused_session = idx;
@@ -4161,14 +4103,7 @@ const Window = struct {
                     self.session_interaction_component.acknowledgeAttention(clicked_session);
                     self.session_interaction_component.setAttention(clicked_session, false, now);
 
-                    const grid_row: c_int = @intCast(clicked_session / self.grid.cols);
-                    const grid_col: c_int = @intCast(clicked_session % self.grid.cols);
-                    const start_rect = Rect{
-                        .x = grid_col * self.cell_width_pixels,
-                        .y = grid_row * self.cell_height_pixels,
-                        .w = self.cell_width_pixels,
-                        .h = self.cell_height_pixels,
-                    };
+                    const start_rect = self.gridLines().tileRect(clicked_session);
                     const target_rect = Rect{ .x = 0, .y = 0, .w = self.render_width, .h = self.render_height };
 
                     self.anim_state.focused_session = clicked_session;
@@ -4368,8 +4303,7 @@ const Window = struct {
             self.render_width,
             self.render_height,
             self.ui_scale,
-            self.cell_width_pixels,
-            self.cell_height_pixels,
+            self.gridLines(),
             self.gridFont(),
             self.fullFont(),
             self.grid.cols,
@@ -4404,14 +4338,7 @@ const Window = struct {
                 self.session_interaction_component.acknowledgeAttention(idx);
                 self.session_interaction_component.setAttention(idx, false, now);
 
-                const grid_row: c_int = @intCast(idx / self.grid.cols);
-                const grid_col: c_int = @intCast(idx % self.grid.cols);
-                const cell_rect = Rect{
-                    .x = grid_col * self.cell_width_pixels,
-                    .y = grid_row * self.cell_height_pixels,
-                    .w = self.cell_width_pixels,
-                    .h = self.cell_height_pixels,
-                };
+                const cell_rect = self.gridLines().tileRect(idx);
                 const target_rect = Rect{ .x = 0, .y = 0, .w = self.render_width, .h = self.render_height };
 
                 self.anim_state.focused_session = idx;
@@ -4488,19 +4415,12 @@ const Window = struct {
                     if (spawned_count == 1) {
                         std.debug.print("UI requested collapse ignored (single terminal)\n", .{});
                     } else if (app.animations_enabled) {
-                        grid_nav.startCollapseToGrid(&self.anim_state, now, self.cell_width_pixels, self.cell_height_pixels, self.render_width, self.render_height, self.grid.cols);
+                        grid_nav.startCollapseToGrid(&self.anim_state, now, &self.gridLines(), self.render_width, self.render_height);
                     } else {
-                        const grid_row: c_int = @intCast(self.anim_state.focused_session / self.grid.cols);
-                        const grid_col: c_int = @intCast(self.anim_state.focused_session % self.grid.cols);
                         self.anim_state.mode = .Grid;
                         self.anim_state.start_time = now;
                         self.anim_state.start_rect = Rect{ .x = 0, .y = 0, .w = self.render_width, .h = self.render_height };
-                        self.anim_state.target_rect = Rect{
-                            .x = grid_col * self.cell_width_pixels,
-                            .y = grid_row * self.cell_height_pixels,
-                            .w = self.cell_width_pixels,
-                            .h = self.cell_height_pixels,
-                        };
+                        self.anim_state.target_rect = self.gridLines().tileRect(self.anim_state.focused_session);
                     }
                     std.debug.print("UI requested collapse of focused session: {d}\n", .{self.anim_state.focused_session});
                 }
@@ -4755,8 +4675,7 @@ const Window = struct {
                     self.render_width,
                     self.render_height,
                     self.ui_scale,
-                    self.cell_width_pixels,
-                    self.cell_height_pixels,
+                    self.gridLines(),
                     self.gridFont(),
                     self.fullFont(),
                     self.grid.cols,
@@ -4940,8 +4859,7 @@ const Window = struct {
             self.render_width,
             self.render_height,
             self.ui_scale,
-            self.cell_width_pixels,
-            self.cell_height_pixels,
+            self.gridLines(),
             self.gridFont(),
             self.fullFont(),
             self.grid.cols,
@@ -5006,8 +4924,7 @@ const Window = struct {
                 &self.render_cache,
                 sessions,
                 self.session_interaction_component.viewSlice(),
-                self.cell_width_pixels,
-                self.cell_height_pixels,
+                &self.gridLines(),
                 self.grid.cols,
                 self.grid.rows,
                 &self.anim_state,
@@ -6609,14 +6526,15 @@ test "pickWindowAtPoint prefers the focused window when windows overlap" {
 test "dropSlotForPoint maps a screen point to the target grid slot" {
     // 800x600pt window at (100, 100), 2x retina, 2x2 grid of 800x600px cells.
     const rect = WindowRect{ .x = 100, .y = 100, .w = 800, .h = 600 };
-    try std.testing.expectEqual(@as(?usize, 0), dropSlotForPoint(110, 110, rect, 2.0, 2.0, 800, 600, 2, 2, 4));
-    try std.testing.expectEqual(@as(?usize, 1), dropSlotForPoint(600, 110, rect, 2.0, 2.0, 800, 600, 2, 2, 4));
-    try std.testing.expectEqual(@as(?usize, 2), dropSlotForPoint(110, 500, rect, 2.0, 2.0, 800, 600, 2, 2, 4));
-    try std.testing.expectEqual(@as(?usize, 3), dropSlotForPoint(899, 699, rect, 2.0, 2.0, 800, 600, 2, 2, 4));
+    const quad = grid_layout.GridLines.equal(2, 2, 1600, 1200);
+    try std.testing.expectEqual(@as(?usize, 0), dropSlotForPoint(110, 110, rect, 2.0, 2.0, &quad, 4));
+    try std.testing.expectEqual(@as(?usize, 1), dropSlotForPoint(600, 110, rect, 2.0, 2.0, &quad, 4));
+    try std.testing.expectEqual(@as(?usize, 2), dropSlotForPoint(110, 500, rect, 2.0, 2.0, &quad, 4));
+    try std.testing.expectEqual(@as(?usize, 3), dropSlotForPoint(899, 699, rect, 2.0, 2.0, &quad, 4));
     // Past the last visible tile (3 tiles in a 2x2 grid): no slot.
-    try std.testing.expectEqual(@as(?usize, null), dropSlotForPoint(899, 699, rect, 2.0, 2.0, 800, 600, 2, 2, 3));
+    try std.testing.expectEqual(@as(?usize, null), dropSlotForPoint(899, 699, rect, 2.0, 2.0, &quad, 3));
     // Outside the window.
-    try std.testing.expectEqual(@as(?usize, null), dropSlotForPoint(50, 110, rect, 2.0, 2.0, 800, 600, 2, 2, 4));
+    try std.testing.expectEqual(@as(?usize, null), dropSlotForPoint(50, 110, rect, 2.0, 2.0, &quad, 4));
     // A single full-window pane is slot 0 anywhere inside.
-    try std.testing.expectEqual(@as(?usize, 0), dropSlotForPoint(700, 500, rect, 2.0, 2.0, 1600, 1200, 1, 1, 1));
+    try std.testing.expectEqual(@as(?usize, 0), dropSlotForPoint(700, 500, rect, 2.0, 2.0, &grid_layout.GridLines.equal(1, 1, 1600, 1200), 1));
 }

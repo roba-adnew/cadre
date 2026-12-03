@@ -27,6 +27,143 @@ pub const GridPosition = struct {
     }
 };
 
+/// Where a grid shape's inner lines sit, as fractions of the grid's width and
+/// height: `col[k]` is the line right of column k, `row[k]` the line under row
+/// k. Only the first cols-1 / rows-1 entries mean anything.
+pub const Splits = struct {
+    col: [max_grid_size - 1]f64 = @splat(0),
+    row: [max_grid_size - 1]f64 = @splat(0),
+
+    pub fn equal(cols: usize, rows: usize) Splits {
+        var self = Splits{};
+        equalize(self.col[0 .. cols - 1]);
+        equalize(self.row[0 .. rows - 1]);
+        return self;
+    }
+
+    fn equalize(fracs: []f64) void {
+        const n: f64 = @floatFromInt(fracs.len + 1);
+        for (fracs, 1..) |*f, k| f.* = @as(f64, @floatFromInt(k)) / n;
+    }
+};
+
+pub const Axis = enum { col, row };
+
+/// A window's grid lines in render pixels: column c spans `xs[c]..xs[c+1]`,
+/// row r spans `ys[r]..ys[r+1]`. The far lines sit at a whole multiple of the
+/// even tile size (`render / cols`, as tiles always were), so even splits give
+/// exactly the tiles the grid had before its lines could move.
+pub const GridLines = struct {
+    cols: usize = 1,
+    rows: usize = 1,
+    xs: [max_grid_size + 1]c_int = @splat(0),
+    ys: [max_grid_size + 1]c_int = @splat(0),
+
+    pub fn init(cols: usize, rows: usize, width: c_int, height: c_int, splits: *const Splits) GridLines {
+        var self = GridLines{ .cols = cols, .rows = rows };
+        place(self.xs[0 .. cols + 1], width, splits.col[0 .. cols - 1]);
+        place(self.ys[0 .. rows + 1], height, splits.row[0 .. rows - 1]);
+        return self;
+    }
+
+    pub fn equal(cols: usize, rows: usize, width: c_int, height: c_int) GridLines {
+        return init(cols, rows, width, height, &Splits.equal(cols, rows));
+    }
+
+    fn place(out: []c_int, extent: c_int, fracs: []const f64) void {
+        const n: c_int = @intCast(out.len - 1);
+        const end = @max(0, @divFloor(extent, n)) * n;
+        out[0] = 0;
+        out[out.len - 1] = end;
+        for (fracs, 1..) |f, k| out[k] = @intFromFloat(@round(f * @as(f64, @floatFromInt(end))));
+    }
+
+    pub fn tileRect(self: *const GridLines, idx: usize) Rect {
+        const col = idx % self.cols;
+        const row = idx / self.cols;
+        const x = self.xs[col];
+        const w = self.xs[col + 1] - x;
+        if (row < self.rows) return .{ .x = x, .y = self.ys[row], .w = w, .h = self.ys[row + 1] - self.ys[row] };
+        // Past the last row (a terminal parked off the grid): even rows go on below it.
+        const h = @divFloor(self.ys[self.rows], @as(c_int, @intCast(self.rows)));
+        return .{ .x = x, .y = @as(c_int, @intCast(row)) * h, .w = w, .h = h };
+    }
+
+    /// The column under `x`; left of the grid is column 0, and right of its
+    /// last line is the last column.
+    pub fn colAt(self: *const GridLines, x: c_int) usize {
+        return lastAtOrBefore(self.xs[1..self.cols], x);
+    }
+
+    pub fn rowAt(self: *const GridLines, y: c_int) usize {
+        return lastAtOrBefore(self.ys[1..self.rows], y);
+    }
+
+    pub fn tileAt(self: *const GridLines, x: c_int, y: c_int) usize {
+        return self.rowAt(y) * self.cols + self.colAt(x);
+    }
+
+    /// How many of the `inner` lines (in order) sit at or before `v`.
+    fn lastAtOrBefore(inner: []const c_int, v: c_int) usize {
+        var n: usize = 0;
+        while (n < inner.len and inner[n] <= v) n += 1;
+        return n;
+    }
+
+    /// The pixel position of every line along `axis`, outer ones included.
+    pub fn edges(self: *const GridLines, axis: Axis) []const c_int {
+        return switch (axis) {
+            .col => self.xs[0 .. self.cols + 1],
+            .row => self.ys[0 .. self.rows + 1],
+        };
+    }
+};
+
+/// A grid shape and where its lines were last.
+pub const ShapeSplits = struct {
+    cols: usize = 1,
+    rows: usize = 1,
+    splits: Splits = .{},
+
+    /// "3x2:0.40000,0.70000:0.50000" (column lines, then row lines), as
+    /// persistence.toml keeps it.
+    pub fn format(self: ShapeSplits, buf: []u8) ![]const u8 {
+        var w = std.Io.Writer.fixed(buf);
+        try w.print("{d}x{d}:", .{ self.cols, self.rows });
+        for (self.splits.col[0 .. self.cols - 1], 0..) |f, i| try w.print("{s}{d:.5}", .{ if (i == 0) "" else ",", f });
+        try w.writeAll(":");
+        for (self.splits.row[0 .. self.rows - 1], 0..) |f, i| try w.print("{s}{d:.5}", .{ if (i == 0) "" else ",", f });
+        return w.buffered();
+    }
+
+    /// Null for anything `format` didn't write, or lines out of order.
+    pub fn parse(text: []const u8) ?ShapeSplits {
+        var parts = std.mem.splitScalar(u8, text, ':');
+        const dims = parts.next() orelse return null;
+        const x = std.mem.indexOfScalar(u8, dims, 'x') orelse return null;
+        const cols = std.fmt.parseInt(usize, dims[0..x], 10) catch return null;
+        const rows = std.fmt.parseInt(usize, dims[x + 1 ..], 10) catch return null;
+        if (cols == 0 or rows == 0 or cols > max_grid_size or rows > max_grid_size) return null;
+        var self = ShapeSplits{ .cols = cols, .rows = rows };
+        if (!parseFracs(parts.next() orelse return null, self.splits.col[0 .. cols - 1])) return null;
+        if (!parseFracs(parts.next() orelse return null, self.splits.row[0 .. rows - 1])) return null;
+        if (parts.next() != null) return null;
+        return self;
+    }
+
+    fn parseFracs(text: []const u8, out: []f64) bool {
+        if (out.len == 0) return text.len == 0;
+        var it = std.mem.splitScalar(u8, text, ',');
+        var prev: f64 = 0;
+        for (out) |*f| {
+            f.* = std.fmt.parseFloat(f64, it.next() orelse return false) catch return false;
+            if (!(f.* > prev and f.* < 1)) return false;
+            prev = f.*;
+        }
+        return it.next() == null;
+    }
+};
+
 /// Animation state for a terminal moving between grid positions.
 pub const TerminalAnimation = struct {
     session_idx: usize,
@@ -58,6 +195,11 @@ pub const GridLayout = struct {
     /// default; drag-reorder slides use the snappier reorder_duration_ms.
     duration_ms: i64 = animation_duration_ms,
     allocator: std.mem.Allocator,
+    /// The current shape's lines (see `setShape`).
+    current: ShapeSplits = .{},
+    /// Each shape this window has shown, with its lines as they were last.
+    shapes: [32]ShapeSplits = undefined,
+    shape_count: usize = 0,
 
     pub const animation_duration_ms: i64 = 300;
     /// Drag-reorder re-slots are one-cell hops committed live mid-drag; the
@@ -171,31 +313,14 @@ pub const GridLayout = struct {
         self.duration_ms = duration_ms;
 
         // Calculate where each active session will move from/to
-        const old_cell_w = @divFloor(render_width, @as(c_int, @intCast(self.cols)));
-        const old_cell_h = @divFloor(render_height, @as(c_int, @intCast(self.rows)));
-        const new_cell_w = @divFloor(render_width, @as(c_int, @intCast(new_cols)));
-        const new_cell_h = @divFloor(render_height, @as(c_int, @intCast(new_rows)));
+        const old_lines = self.lines(render_width, render_height);
+        self.setShape(new_cols, new_rows);
+        const new_lines = self.lines(render_width, render_height);
 
         for (session_moves, 0..) |move, i| {
-            const new_pos = GridPosition.fromIndex(move.session_idx, new_cols);
-
-            const target_rect = Rect{
-                .x = @as(c_int, @intCast(new_pos.col)) * new_cell_w,
-                .y = @as(c_int, @intCast(new_pos.row)) * new_cell_h,
-                .w = new_cell_w,
-                .h = new_cell_h,
-            };
-
+            const target_rect = new_lines.tileRect(move.session_idx);
             const seeded_rect: ?Rect = if (i < max_terminals) seeded[i] else null;
-            const start_rect = seeded_rect orelse if (move.old_index) |old_idx| blk: {
-                const old_pos = GridPosition.fromIndex(old_idx, self.cols);
-                break :blk Rect{
-                    .x = @as(c_int, @intCast(old_pos.col)) * old_cell_w,
-                    .y = @as(c_int, @intCast(old_pos.row)) * old_cell_h,
-                    .w = old_cell_w,
-                    .h = old_cell_h,
-                };
-            } else target_rect;
+            const start_rect = seeded_rect orelse if (move.old_index) |old_idx| old_lines.tileRect(old_idx) else target_rect;
 
             try self.animations.append(self.allocator, .{
                 .session_idx = move.session_idx,
@@ -205,9 +330,85 @@ pub const GridLayout = struct {
             });
         }
 
-        self.cols = new_cols;
-        self.rows = new_rows;
         self.is_resizing = true;
+    }
+
+    /// Switch to a `cols` x `rows` grid. Its lines come back as they were the
+    /// last time it showed; a shape showing for the first time keeps the column
+    /// lines of the shape before it when the column count is the same (rows
+    /// likewise), and splits evenly otherwise.
+    pub fn setShape(self: *GridLayout, cols: usize, rows: usize) void {
+        self.cols = cols;
+        self.rows = rows;
+        if (self.current.cols == cols and self.current.rows == rows) return;
+        const prev = self.current;
+        self.current = for (self.shapes[0..self.shape_count]) |s| {
+            if (s.cols == cols and s.rows == rows) break s;
+        } else blk: {
+            var next = ShapeSplits{ .cols = cols, .rows = rows, .splits = Splits.equal(cols, rows) };
+            if (prev.cols == cols) next.splits.col = prev.splits.col;
+            if (prev.rows == rows) next.splits.row = prev.splits.row;
+            self.remember(next);
+            break :blk next;
+        };
+    }
+
+    /// The grid's lines in a `width` x `height` render area.
+    pub fn lines(self: *const GridLayout, width: c_int, height: c_int) GridLines {
+        // Shape set without setShape (cols/rows assigned directly): even lines.
+        if (self.current.cols != self.cols or self.current.rows != self.rows) return GridLines.equal(self.cols, self.rows, width, height);
+        return GridLines.init(self.cols, self.rows, width, height, &self.current.splits);
+    }
+
+    /// Move inner line `line` along `axis` (1 = the line right of the first
+    /// column, or under the first row) to pixel `px`, keeping every tile at
+    /// least `min_px`. Returns whether the line moved.
+    pub fn moveLine(self: *GridLayout, axis: Axis, line: usize, px: c_int, width: c_int, height: c_int, min_px: c_int) bool {
+        self.setShape(self.cols, self.rows);
+        const grid_lines = self.lines(width, height);
+        const at = grid_lines.edges(axis);
+        if (line == 0 or line + 1 >= at.len) return false;
+        const lo = at[line - 1] + min_px;
+        const hi = at[line + 1] - min_px;
+        if (lo > hi) return false;
+        const to = std.math.clamp(px, lo, hi);
+        if (to == at[line]) return false;
+        const fracs = switch (axis) {
+            .col => &self.current.splits.col,
+            .row => &self.current.splits.row,
+        };
+        fracs[line - 1] = @as(f64, @floatFromInt(to)) / @as(f64, @floatFromInt(at[at.len - 1]));
+        self.remember(self.current);
+        return true;
+    }
+
+    /// Even lines for the current shape (double-click on a line).
+    pub fn resetLines(self: *GridLayout) void {
+        self.setShape(self.cols, self.rows);
+        self.current.splits = Splits.equal(self.cols, self.rows);
+        self.remember(self.current);
+    }
+
+    /// Keep `entry` as its shape's lines, replacing what was kept for that
+    /// shape. Full, the shape kept longest ago makes room.
+    pub fn remember(self: *GridLayout, entry: ShapeSplits) void {
+        for (self.shapes[0..self.shape_count]) |*s| {
+            if (s.cols == entry.cols and s.rows == entry.rows) {
+                s.* = entry;
+                return;
+            }
+        }
+        if (self.shape_count == self.shapes.len) {
+            std.mem.copyForwards(ShapeSplits, self.shapes[0 .. self.shapes.len - 1], self.shapes[1..]);
+            self.shape_count -= 1;
+        }
+        self.shapes[self.shape_count] = entry;
+        self.shape_count += 1;
+    }
+
+    /// Every shape whose lines are kept, for persistence.
+    pub fn keptShapes(self: *const GridLayout) []const ShapeSplits {
+        return self.shapes[0..self.shape_count];
     }
 
     /// Update resize animation state. Returns true if animation is complete.
@@ -336,6 +537,113 @@ test "updateResize completes at the configured duration" {
     try grid.startResize(2, 1, 0, 200, 100, &moves);
     try std.testing.expect(!grid.updateResize(GridLayout.animation_duration_ms - 1));
     try std.testing.expect(grid.updateResize(GridLayout.animation_duration_ms));
+}
+
+test "even GridLines give exactly the tiles of the old render / cols formula" {
+    const sizes = [_]c_int{ 0, 1, 7, 799, 800, 1279, 1280, 1281, 2559, 3024, 5119, 6016 };
+    for (1..max_grid_size + 1) |cols| {
+        for (1..max_grid_size + 1) |rows| {
+            for (sizes) |w| {
+                for (sizes) |h| {
+                    const lines = GridLines.equal(cols, rows, w, h);
+                    const cw = @divFloor(w, @as(c_int, @intCast(cols)));
+                    const ch = @divFloor(h, @as(c_int, @intCast(rows)));
+                    // Every slot of the grid plus a row of parked ones under it.
+                    for (0..cols * (rows + 1)) |i| {
+                        const old = Rect{
+                            .x = @as(c_int, @intCast(i % cols)) * cw,
+                            .y = @as(c_int, @intCast(i / cols)) * ch,
+                            .w = cw,
+                            .h = ch,
+                        };
+                        try std.testing.expectEqual(old, lines.tileRect(i));
+                    }
+                    // Hit test: min(floor(p / cell), n - 1), as layout.calculateHoveredSession did.
+                    if (cw > 0 and ch > 0) {
+                        var x: c_int = 0;
+                        while (x < w) : (x += @max(1, @divFloor(w, 37))) {
+                            const want: usize = @min(@as(usize, @intCast(@divFloor(x, cw))), cols - 1);
+                            try std.testing.expectEqual(want, lines.colAt(x));
+                        }
+                        var y: c_int = 0;
+                        while (y < h) : (y += @max(1, @divFloor(h, 29))) {
+                            const want: usize = @min(@as(usize, @intCast(@divFloor(y, ch))), rows - 1);
+                            try std.testing.expectEqual(want, lines.rowAt(y));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "setShape keeps each shape's lines and seeds a new shape from the one before" {
+    var grid = try GridLayout.init(std.testing.allocator);
+    defer grid.deinit();
+    grid.setShape(3, 2);
+    try std.testing.expect(grid.moveLine(.col, 1, 300, 1200, 800, 50));
+    try std.testing.expect(grid.moveLine(.row, 1, 500, 1200, 800, 50));
+    try std.testing.expectEqual(@as(c_int, 300), grid.lines(1200, 800).xs[1]);
+
+    // 3x3 is new: same column count, so it takes 3x2's column lines; rows even.
+    grid.setShape(3, 3);
+    const l33 = grid.lines(1200, 900);
+    try std.testing.expectEqual(@as(c_int, 300), l33.xs[1]);
+    try std.testing.expectEqual(@as(c_int, 300), l33.ys[1]);
+    try std.testing.expect(grid.moveLine(.col, 1, 600, 1200, 900, 50));
+
+    // 4x3 is new with a different column count: even columns, 3x3's rows.
+    grid.setShape(4, 3);
+    try std.testing.expectEqual(@as(c_int, 300), grid.lines(1200, 900).xs[1]);
+
+    // Back to 3x2: its own lines, untouched by the 3x3 drag.
+    grid.setShape(3, 2);
+    const l32 = grid.lines(1200, 800);
+    try std.testing.expectEqual(@as(c_int, 300), l32.xs[1]);
+    try std.testing.expectEqual(@as(c_int, 500), l32.ys[1]);
+    grid.setShape(3, 3);
+    try std.testing.expectEqual(@as(c_int, 600), grid.lines(1200, 900).xs[1]);
+
+    // Reset: this shape only.
+    grid.resetLines();
+    try std.testing.expectEqual(@as(c_int, 400), grid.lines(1200, 900).xs[1]);
+    grid.setShape(3, 2);
+    try std.testing.expectEqual(@as(c_int, 300), grid.lines(1200, 800).xs[1]);
+}
+
+test "moveLine keeps every tile at least the minimum" {
+    var grid = try GridLayout.init(std.testing.allocator);
+    defer grid.deinit();
+    grid.setShape(3, 1);
+    // Lines at 400 and 800; the first can go no further than 800 - 100.
+    try std.testing.expect(grid.moveLine(.col, 1, 790, 1200, 600, 100));
+    try std.testing.expectEqual(@as(c_int, 700), grid.lines(1200, 600).xs[1]);
+    try std.testing.expect(grid.moveLine(.col, 1, -50, 1200, 600, 100));
+    try std.testing.expectEqual(@as(c_int, 100), grid.lines(1200, 600).xs[1]);
+    // Already there; outer lines and lines a 1-row grid hasn't don't move.
+    try std.testing.expect(!grid.moveLine(.col, 1, 100, 1200, 600, 100));
+    try std.testing.expect(!grid.moveLine(.col, 0, 10, 1200, 600, 100));
+    try std.testing.expect(!grid.moveLine(.col, 3, 10, 1200, 600, 100));
+    try std.testing.expect(!grid.moveLine(.row, 1, 10, 1200, 600, 100));
+    // Lines keep their place as fractions when the window changes size.
+    try std.testing.expectEqual(@as(c_int, 200), grid.lines(2400, 600).xs[1]);
+}
+
+test "ShapeSplits round-trips through its persistence text" {
+    var grid = try GridLayout.init(std.testing.allocator);
+    defer grid.deinit();
+    grid.setShape(3, 2);
+    _ = grid.moveLine(.col, 2, 1000, 1200, 800, 50);
+    var buf: [256]u8 = undefined;
+    const text = try grid.current.format(&buf);
+    try std.testing.expectEqualStrings("3x2:0.33333,0.83333:0.50000", text);
+    const back = ShapeSplits.parse(text) orelse return error.ParseFailed;
+    try std.testing.expectEqual(GridLines.init(3, 2, 1200, 800, &grid.current.splits), GridLines.init(3, 2, 1200, 800, &back.splits));
+    try std.testing.expect(ShapeSplits.parse("1x1::") != null);
+    try std.testing.expect(ShapeSplits.parse("3x2:0.5,0.4:0.5") == null); // out of order
+    try std.testing.expect(ShapeSplits.parse("3x2:0.3:0.5") == null); // a line short
+    try std.testing.expect(ShapeSplits.parse("13x1::") == null);
+    try std.testing.expect(ShapeSplits.parse("garbage") == null);
 }
 
 test "GridPosition" {

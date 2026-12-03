@@ -196,12 +196,10 @@ pub const ContextMenuComponent = struct {
     /// In grid view, make the right-clicked pane the focused one so the
     /// terminal actions apply to it rather than to the previously focused pane.
     fn selectPaneUnder(host: *const types.UiHost, x: c_int, y: c_int, actions: *types.UiActionQueue) void {
-        if (host.view_mode != .Grid or host.cell_w <= 0 or host.cell_h <= 0) return;
-        if (x < 0 or y < 0) return;
-        const col: usize = @intCast(@divFloor(x, host.cell_w));
-        const row: usize = @intCast(@divFloor(y, host.cell_h));
-        if (col >= host.grid_cols or row >= host.grid_rows) return;
-        const idx = row * host.grid_cols + col;
+        if (host.view_mode != .Grid) return;
+        const lines = &host.lines;
+        if (x < 0 or y < 0 or x >= lines.xs[lines.cols] or y >= lines.ys[lines.rows]) return;
+        const idx = lines.tileAt(x, y);
         if (idx == host.focused_session or idx >= host.sessions.len) return;
         const info = host.sessions[idx];
         if (!info.spawned or info.hidden) return;

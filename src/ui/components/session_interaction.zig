@@ -382,9 +382,7 @@ pub const SessionInteractionComponent = struct {
                 }
 
                 if (host.view_mode == .Grid) {
-                    const grid_col_idx: usize = @min(@as(usize, @intCast(@divFloor(mouse_x, host.cell_w))), host.grid_cols - 1);
-                    const grid_row_idx: usize = @min(@as(usize, @intCast(@divFloor(mouse_y, host.cell_h))), host.grid_rows - 1);
-                    const clicked_session: usize = grid_row_idx * host.grid_cols + grid_col_idx;
+                    const clicked_session = host.lines.tileAt(mouse_x, mouse_y);
                     if (clicked_session >= self.sessions.len) return false;
 
                     // Cmd+Left-click opens the link under the cursor (OSC 8 or
@@ -831,7 +829,7 @@ pub const SessionInteractionComponent = struct {
                 }
                 if (!dragging_scrollbar and inGridView(host.view_mode) and self.reorder_phase == .active) {
                     const inside = pointerInsideWindow(mouse_x, mouse_y, host.window_w, host.window_h);
-                    if (if (inside) reorderTargetSlot(mouse_x, mouse_y, host.grid_cols, host.grid_rows, host.cell_w, host.cell_h, visibleCount(self.sessions)) else null) |target| {
+                    if (if (inside) reorderTargetSlot(mouse_x, mouse_y, &host.lines, visibleCount(self.sessions)) else null) |target| {
                         if (target != self.reorder_slot) {
                             actions.append(.{ .ReorderGridSessions = .{ .from = self.reorder_slot, .to = target } }) catch |err| {
                                 log.warn("failed to queue reorder action {d}->{d}: {}", .{ self.reorder_slot, target, err });
@@ -1408,13 +1406,11 @@ fn gridViewHitFromMouse(
 ) ?GridHit {
     if (host.view_mode != .Grid) return null;
     if (mouse_x < 0 or mouse_y < 0) return null;
-    if (host.cell_w <= 0 or host.cell_h <= 0 or host.grid_cols == 0 or host.grid_rows == 0) return null;
     if (host.grid_cell_w <= 0 or host.grid_cell_h <= 0) return null;
 
-    const gc: usize = @min(@as(usize, @intCast(@divFloor(mouse_x, host.cell_w))), host.grid_cols - 1);
-    const gr: usize = @min(@as(usize, @intCast(@divFloor(mouse_y, host.cell_h))), host.grid_rows - 1);
-    const idx = gr * host.grid_cols + gc;
+    const idx = host.lines.tileAt(mouse_x, mouse_y);
     if (idx >= sessions.len) return null;
+    const tile = host.lines.tileRect(idx);
 
     const session = sessions[idx];
     if (!session.spawned or session.terminal == null) return null;
@@ -1424,10 +1420,10 @@ fn gridViewHitFromMouse(
     if (term_cols == 0 or term_rows == 0) return null;
 
     const padding = dpi.scale(renderer_mod.terminal_padding, host.ui_scale);
-    const origin_x = @as(c_int, @intCast(gc)) * host.cell_w + padding;
-    const origin_y = @as(c_int, @intCast(gr)) * host.cell_h + padding;
-    const drawable_w = host.cell_w - padding * 2;
-    const drawable_h = host.cell_h - padding * 2;
+    const origin_x = tile.x + padding;
+    const origin_y = tile.y + padding;
+    const drawable_w = tile.w - padding * 2;
+    const drawable_h = tile.h - padding * 2;
     if (drawable_w <= 0 or drawable_h <= 0) return null;
     if (mouse_x < origin_x or mouse_y < origin_y) return null;
 
@@ -1483,18 +1479,15 @@ fn gridTileCellFromMouse(
     term_rows: u16,
 ) ?CellPosition {
     if (host.grid_cols == 0) return null;
-    if (host.cell_w <= 0 or host.cell_h <= 0) return null;
     if (host.grid_cell_w <= 0 or host.grid_cell_h <= 0) return null;
     if (term_cols == 0 or term_rows == 0) return null;
 
-    const gc = session_idx % host.grid_cols;
-    const gr = session_idx / host.grid_cols;
-
+    const tile = host.lines.tileRect(session_idx);
     const padding = dpi.scale(renderer_mod.terminal_padding, host.ui_scale);
-    const origin_x = @as(c_int, @intCast(gc)) * host.cell_w + padding;
-    const origin_y = @as(c_int, @intCast(gr)) * host.cell_h + padding;
-    const drawable_w = host.cell_w - padding * 2;
-    const drawable_h = host.cell_h - padding * 2;
+    const origin_x = tile.x + padding;
+    const origin_y = tile.y + padding;
+    const drawable_w = tile.w - padding * 2;
+    const drawable_h = tile.h - padding * 2;
     if (drawable_w <= 0 or drawable_h <= 0) return null;
     if (mouse_x < origin_x or mouse_y < origin_y) return null;
 
@@ -1987,9 +1980,7 @@ fn calculateHoveredSession(
             if (mouse_x < 0 or mouse_x >= host.window_w or
                 mouse_y < 0 or mouse_y >= host.window_h) return null;
 
-            const grid_col_idx: usize = @min(@as(usize, @intCast(@divFloor(mouse_x, host.cell_w))), host.grid_cols - 1);
-            const grid_row_idx: usize = @min(@as(usize, @intCast(@divFloor(mouse_y, host.cell_h))), host.grid_rows - 1);
-            return grid_row_idx * host.grid_cols + grid_col_idx;
+            return host.lines.tileAt(mouse_x, mouse_y);
         },
         .Full, .PanningLeft, .PanningRight, .PanningUp, .PanningDown => host.focused_session,
         .Expanding, .Collapsing => {
@@ -2069,25 +2060,21 @@ fn reorderPressMoved(dx: f32, dy: f32) bool {
 fn reorderTargetSlot(
     mouse_x: c_int,
     mouse_y: c_int,
-    grid_cols: usize,
-    grid_rows: usize,
-    cell_w: c_int,
-    cell_h: c_int,
+    lines: *const types.GridLines,
     visible_count: usize,
 ) ?usize {
-    if (cell_w <= 0 or cell_h <= 0 or grid_cols == 0 or grid_rows == 0) return null;
     if (mouse_x < 0 or mouse_y < 0) return null;
-    const col: usize = @min(@as(usize, @intCast(@divFloor(mouse_x, cell_w))), grid_cols - 1);
-    const row: usize = @min(@as(usize, @intCast(@divFloor(mouse_y, cell_h))), grid_rows - 1);
-    const slot: usize = row * grid_cols + col;
+    const slot = lines.tileAt(mouse_x, mouse_y);
     if (slot >= visible_count) return null;
-    // Dead band: 1/32 of the cell along each edge.
-    const local_x = mouse_x - @as(c_int, @intCast(col)) * cell_w;
-    const local_y = mouse_y - @as(c_int, @intCast(row)) * cell_h;
-    const band_x = @divTrunc(cell_w, 32);
-    const band_y = @divTrunc(cell_h, 32);
-    if (local_x < band_x or local_x >= cell_w - band_x) return null;
-    if (local_y < band_y or local_y >= cell_h - band_y) return null;
+    const tile = lines.tileRect(slot);
+    if (tile.w <= 0 or tile.h <= 0) return null;
+    // Dead band: 1/32 of the tile along each edge.
+    const local_x = mouse_x - tile.x;
+    const local_y = mouse_y - tile.y;
+    const band_x = @divTrunc(tile.w, 32);
+    const band_y = @divTrunc(tile.h, 32);
+    if (local_x < band_x or local_x >= tile.w - band_x) return null;
+    if (local_y < band_y or local_y >= tile.h - band_y) return null;
     return slot;
 }
 
@@ -2096,14 +2083,7 @@ fn sessionRectForIndex(host: *const types.UiHost, idx: usize) ?geom.Rect {
         .Grid, .GridResizing => {
             const max_slots = host.grid_cols * host.grid_rows;
             if (idx >= max_slots) return null;
-            const grid_col: c_int = @intCast(idx % host.grid_cols);
-            const grid_row: c_int = @intCast(idx / host.grid_cols);
-            return .{
-                .x = grid_col * host.cell_w,
-                .y = grid_row * host.cell_h,
-                .w = host.cell_w,
-                .h = host.cell_h,
-            };
+            return host.lines.tileRect(idx);
         },
         .Full, .PanningLeft, .PanningRight, .PanningUp, .PanningDown => {
             if (idx != host.focused_session) return null;
@@ -2134,18 +2114,19 @@ const testing = std.testing;
 test "reorderTargetSlot fires once inside a tile, only on visible slots" {
     // 2x2 grid of 100x100 cells. Tile 1 spans x 100..200; its dead band is
     // 3px along each edge.
-    try testing.expectEqual(@as(?usize, 1), reorderTargetSlot(150, 50, 2, 2, 100, 100, 4));
-    try testing.expectEqual(@as(?usize, 1), reorderTargetSlot(103, 5, 2, 2, 100, 100, 4));
+    const quad = types.GridLines.equal(2, 2, 200, 200);
+    try testing.expectEqual(@as(?usize, 1), reorderTargetSlot(150, 50, &quad, 4));
+    try testing.expectEqual(@as(?usize, 1), reorderTargetSlot(103, 5, &quad, 4));
     // Jitter on the tile 0/1 boundary lands in neither tile.
-    try testing.expectEqual(@as(?usize, null), reorderTargetSlot(101, 50, 2, 2, 100, 100, 4));
-    try testing.expectEqual(@as(?usize, null), reorderTargetSlot(98, 50, 2, 2, 100, 100, 4));
+    try testing.expectEqual(@as(?usize, null), reorderTargetSlot(101, 50, &quad, 4));
+    try testing.expectEqual(@as(?usize, null), reorderTargetSlot(98, 50, &quad, 4));
     // The center of an empty slot (3 visible in a 2x2 grid) is inert; a
     // visible slot's center works.
-    try testing.expectEqual(@as(?usize, null), reorderTargetSlot(150, 150, 2, 2, 100, 100, 3));
-    try testing.expectEqual(@as(?usize, 2), reorderTargetSlot(50, 150, 2, 2, 100, 100, 3));
+    try testing.expectEqual(@as(?usize, null), reorderTargetSlot(150, 150, &quad, 3));
+    try testing.expectEqual(@as(?usize, 2), reorderTargetSlot(50, 150, &quad, 3));
     // Off-window and beyond-grid pointers never re-slot.
-    try testing.expectEqual(@as(?usize, null), reorderTargetSlot(-5, 50, 2, 2, 100, 100, 4));
-    try testing.expectEqual(@as(?usize, null), reorderTargetSlot(500, 50, 2, 2, 100, 100, 4));
+    try testing.expectEqual(@as(?usize, null), reorderTargetSlot(-5, 50, &quad, 4));
+    try testing.expectEqual(@as(?usize, null), reorderTargetSlot(500, 50, &quad, 4));
 }
 
 test "reorderPressMoved triggers strictly past the slop radius" {

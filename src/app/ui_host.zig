@@ -1,6 +1,7 @@
 const app_state = @import("app_state.zig");
 const c = @import("../c.zig");
 const colors_mod = @import("../colors.zig");
+const GridLines = @import("grid_layout.zig").GridLines;
 const prompt_box = @import("prompt_box.zig");
 const session_state = @import("../session/state.zig");
 const ui_mod = @import("../ui/mod.zig");
@@ -54,8 +55,7 @@ pub fn makeUiHost(
     render_width: c_int,
     render_height: c_int,
     ui_scale: f32,
-    cell_width_pixels: c_int,
-    cell_height_pixels: c_int,
+    lines: GridLines,
     grid_font: ui_mod.TermFont,
     full_font: ui_mod.TermFont,
     grid_cols: usize,
@@ -112,8 +112,7 @@ pub fn makeUiHost(
         .ui_scale = ui_scale,
         .grid_cols = grid_cols,
         .grid_rows = grid_rows,
-        .cell_w = cell_width_pixels,
-        .cell_h = cell_height_pixels,
+        .lines = lines,
         .grid_cell_w = grid_font.cell_w,
         .grid_cell_h = grid_font.cell_h,
         .grid_font = grid_font,

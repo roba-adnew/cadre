@@ -1,4 +1,5 @@
 const app_state = @import("app_state.zig");
+const GridLines = @import("grid_layout.zig").GridLines;
 const input = @import("../input/mapper.zig");
 const session_state = @import("../session/state.zig");
 const ui_mod = @import("../ui/mod.zig");
@@ -12,20 +13,11 @@ const ViewMode = app_state.ViewMode;
 pub fn startCollapseToGrid(
     anim_state: *AnimationState,
     now: i64,
-    cell_width_pixels: c_int,
-    cell_height_pixels: c_int,
+    lines: *const GridLines,
     render_width: c_int,
     render_height: c_int,
-    grid_cols: usize,
 ) void {
-    const grid_row: c_int = @intCast(anim_state.focused_session / grid_cols);
-    const grid_col: c_int = @intCast(anim_state.focused_session % grid_cols);
-    const target_rect = Rect{
-        .x = grid_col * cell_width_pixels,
-        .y = grid_row * cell_height_pixels,
-        .w = cell_width_pixels,
-        .h = cell_height_pixels,
-    };
+    const target_rect = lines.tileRect(anim_state.focused_session);
 
     anim_state.mode = .Collapsing;
     anim_state.start_time = now;

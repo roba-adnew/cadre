@@ -497,7 +497,7 @@ pub const ReaderOverlayComponent = struct {
     }
 
     fn readingColumnRect(host: *const types.UiHost, rect: geom.Rect, wrap_cols: usize) geom.Rect {
-        const char_w = @max(1, host.cell_w);
+        const char_w = @max(1, host.lines.tileRect(host.focused_session).w);
         const desired_w = @as(c_int, @intCast(wrap_cols)) * char_w;
         const min_outer_margin = dpi.scale(20, host.ui_scale);
         const max_by_margin = @max(1, rect.w - min_outer_margin * 2);

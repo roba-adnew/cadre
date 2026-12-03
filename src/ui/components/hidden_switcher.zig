@@ -551,8 +551,6 @@ fn testHost(sessions: []const types.SessionUiInfo, theme: *const colors.Theme) t
         .ui_scale = 1.0,
         .grid_cols = 1,
         .grid_rows = 1,
-        .cell_w = 0,
-        .cell_h = 0,
         .term_cols = 80,
         .term_rows = 24,
         .view_mode = .Grid,

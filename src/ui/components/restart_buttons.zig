@@ -55,22 +55,13 @@ pub const RestartButtonsComponent = struct {
                 const mouse_x: c_int = @intFromFloat(event.button.x);
                 const mouse_y: c_int = @intFromFloat(event.button.y);
 
-                // Pointer can be outside the window (captured drag): never cast a negative.
-                const grid_col: usize = @min(@as(usize, @intCast(@max(0, @divFloor(mouse_x, host.cell_w)))), host.grid_cols - 1);
-                const grid_row: usize = @min(@as(usize, @intCast(@max(0, @divFloor(mouse_y, host.cell_h)))), host.grid_rows - 1);
-                const clicked_session: usize = grid_row * host.grid_cols + grid_col;
+                const clicked_session = host.lines.tileAt(mouse_x, mouse_y);
                 if (clicked_session >= host.sessions.len) return false;
 
                 const session_info = host.sessions[clicked_session];
                 if (!(session_info.dead and session_info.spawned)) return false;
 
-                const cell_rect = geom.Rect{
-                    .x = @as(c_int, @intCast(grid_col)) * host.cell_w,
-                    .y = @as(c_int, @intCast(grid_row)) * host.cell_h,
-                    .w = host.cell_w,
-                    .h = host.cell_h,
-                };
-                const button_rect = self.restartButtonRect(cell_rect);
+                const button_rect = self.restartButtonRect(host.lines.tileRect(clicked_session));
                 if (!geom.containsPoint(button_rect, mouse_x, mouse_y)) return false;
 
                 actions.append(.{ .RestartSession = clicked_session }) catch |err| {
@@ -89,22 +80,13 @@ pub const RestartButtonsComponent = struct {
     }
 
     fn hoveredSessionAt(self: *RestartButtonsComponent, host: *const types.UiHost, mouse_x: c_int, mouse_y: c_int) ?usize {
-        if (host.cell_w <= 0 or host.cell_h <= 0) return null;
-        const grid_col: usize = @min(@as(usize, @intCast(@max(0, @divFloor(mouse_x, host.cell_w)))), host.grid_cols - 1);
-        const grid_row: usize = @min(@as(usize, @intCast(@max(0, @divFloor(mouse_y, host.cell_h)))), host.grid_rows - 1);
-        const session_idx: usize = grid_row * host.grid_cols + grid_col;
+        const session_idx = host.lines.tileAt(mouse_x, mouse_y);
         if (session_idx >= host.sessions.len) return null;
 
         const session_info = host.sessions[session_idx];
         if (!(session_info.dead and session_info.spawned)) return null;
 
-        const cell_rect = geom.Rect{
-            .x = @as(c_int, @intCast(grid_col)) * host.cell_w,
-            .y = @as(c_int, @intCast(grid_row)) * host.cell_h,
-            .w = host.cell_w,
-            .h = host.cell_h,
-        };
-        const button_rect = self.restartButtonRect(cell_rect);
+        const button_rect = self.restartButtonRect(host.lines.tileRect(session_idx));
         if (geom.containsPoint(button_rect, mouse_x, mouse_y)) return session_idx;
         return null;
     }
@@ -115,21 +97,13 @@ pub const RestartButtonsComponent = struct {
         // Pointer can be outside the window (captured drag): never cast a negative.
         if (x < 0 or y < 0) return false;
 
-        const grid_col: usize = @min(@as(usize, @intCast(@divFloor(x, host.cell_w))), host.grid_cols - 1);
-        const grid_row: usize = @min(@as(usize, @intCast(@divFloor(y, host.cell_h))), host.grid_rows - 1);
-        const session_idx: usize = grid_row * host.grid_cols + grid_col;
+        const session_idx = host.lines.tileAt(x, y);
         if (session_idx >= host.sessions.len) return false;
 
         const session_info = host.sessions[session_idx];
         if (!(session_info.dead and session_info.spawned)) return false;
 
-        const cell_rect = geom.Rect{
-            .x = @as(c_int, @intCast(grid_col)) * host.cell_w,
-            .y = @as(c_int, @intCast(grid_row)) * host.cell_h,
-            .w = host.cell_w,
-            .h = host.cell_h,
-        };
-        const button_rect = self.restartButtonRect(cell_rect);
+        const button_rect = self.restartButtonRect(host.lines.tileRect(session_idx));
         return geom.containsPoint(button_rect, x, y);
     }
 
@@ -152,15 +126,7 @@ pub const RestartButtonsComponent = struct {
 
         for (host.sessions, 0..) |info, i| {
             if (!(info.dead and info.spawned)) continue;
-            const grid_row: c_int = @intCast(i / host.grid_cols);
-            const grid_col: c_int = @intCast(i % host.grid_cols);
-            const cell_rect = geom.Rect{
-                .x = grid_col * host.cell_w,
-                .y = grid_row * host.cell_h,
-                .w = host.cell_w,
-                .h = host.cell_h,
-            };
-            self.renderButton(renderer, cell_rect, host.theme, cache, i);
+            self.renderButton(renderer, host.lines.tileRect(i), host.theme, cache, i);
         }
     }
 

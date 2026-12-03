@@ -4,6 +4,7 @@ const font_mod = @import("../font.zig");
 const colors = @import("../colors.zig");
 const font_cache = @import("../font_cache.zig");
 const geom = @import("../geom.zig");
+pub const GridLines = @import("../app/grid_layout.zig").GridLines;
 pub const Voice = @import("../voice_switch.zig").Voice;
 
 pub const SessionUiInfo = struct {
@@ -145,8 +146,9 @@ pub const UiHost = struct {
 
     grid_cols: usize,
     grid_rows: usize,
-    cell_w: c_int,
-    cell_h: c_int,
+    /// The grid's lines: every grid tile's rect (`lines.tileRect(i)`) and the
+    /// tile under a point (`lines.tileAt`). Zero-sized for non-grid callers.
+    lines: GridLines = .{},
     /// Grid font's native cell pixel size (grid_render_scale is 1.0). Lets the
     /// grid selection hit-test lay cells out exactly as the renderer does.
     /// Defaults to 0 (hit-test no-ops) for non-grid callers/tests.
