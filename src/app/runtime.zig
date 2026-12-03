@@ -2351,7 +2351,7 @@ const Window = struct {
         self.full_cols = initial_sizes.full.cols;
         self.full_rows = initial_sizes.full.rows;
 
-        std.debug.print("Grid cell terminal size: {d}x{d}; full size: {d}x{d}\n", .{ initial_sizes.grid.cols, initial_sizes.grid.rows, self.full_cols, self.full_rows });
+        std.debug.print("Grid cell terminal size: {d}x{d}; full size: {d}x{d}\n", .{ initial_sizes.grid(0).cols, initial_sizes.grid(0).rows, self.full_cols, self.full_rows });
         std.debug.print("Starting with {d}x{d} grid: {s}\n", .{ self.grid.cols, self.grid.rows, app.shell_path });
 
         const terminal_padding = dpi.scale(renderer_mod.terminal_padding, self.ui_scale);
@@ -2361,8 +2361,8 @@ const Window = struct {
         // All sessions seed at grid-cell size. The first applyTerminalLayoutIfSizeChanged
         // promotes the focused session to full size if the initial view is Full.
         const size = pty_mod.winsize{
-            .ws_row = initial_sizes.grid.rows,
-            .ws_col = initial_sizes.grid.cols,
+            .ws_row = initial_sizes.grid(0).rows,
+            .ws_col = initial_sizes.grid(0).cols,
             .ws_xpixel = @intCast(usable_width),
             .ws_ypixel = @intCast(usable_height),
         };
@@ -2663,7 +2663,7 @@ const Window = struct {
     /// gives up the docked composer's rows.
     fn computeTerminalSizes(self: *Window) layout.Sizes {
         const full_render_height = @max(0, self.render_height - self.composer_height);
-        return layout.calculateTerminalSizes(&self.font, self.render_width, self.render_height, full_render_height, self.grid_font.cell_width, self.grid_font.cell_height, self.grid.cols, self.grid.rows, self.ui_scale);
+        return layout.calculateTerminalSizes(&self.font, self.gridLines(), self.render_width, full_render_height, self.grid_font.cell_width, self.grid_font.cell_height, self.ui_scale);
     }
 
     /// Where every grid tile is.
@@ -3215,9 +3215,9 @@ const Window = struct {
         };
         defer if (snapshots) |*snaps| snaps.deinit(allocator);
         if (applyReorder(sessions, self.session_interaction_component.viewSlice(), &self.render_cache, &self.anim_state, order)) {
-            // Tiles changed cells; repaint every visible pane. PTY
-            // sizes are untouched — a pure permutation keeps the
-            // uniform grid winsize, so no resize fires.
+            // Tiles changed cells; repaint every visible pane. A pane
+            // that lands in a tile of another size is resized by the
+            // next frame's layout pass.
             for (sessions) |session| {
                 if (session.isVisible()) session.markDirty();
             }
