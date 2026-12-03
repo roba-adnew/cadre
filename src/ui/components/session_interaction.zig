@@ -1196,13 +1196,15 @@ pub const SessionInteractionComponent = struct {
     }
 
     fn updateCursor(self: *SessionInteractionComponent, desired: CursorKind) void {
-        if (desired == self.current_cursor) return;
         const target_cursor = switch (desired) {
             .arrow => self.arrow_cursor,
             .ibeam => self.ibeam_cursor,
             .pointer => self.pointer_cursor,
             .grab => self.grab_cursor,
         };
+        // The grid lines (grid_divider.zig) set their own cursor in between.
+        const shown: ?*c.SDL_Cursor = c.SDL_GetCursor();
+        if (desired == self.current_cursor and shown == target_cursor) return;
         if (target_cursor) |cursor| {
             _ = c.SDL_SetCursor(cursor);
             self.current_cursor = desired;

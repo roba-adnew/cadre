@@ -432,6 +432,15 @@ pub const Persistence = struct {
         window: WindowConfig = .{},
         focused_session: usize = 0,
         zoomed: bool = false,
+        /// Where the window's grid lines are, one owned entry per grid shape
+        /// ("3x2:0.40000,0.70000:0.50000": column lines, then row lines, as
+        /// fractions; app/grid_layout.zig ShapeSplits reads and writes them).
+        grid_lines: std.ArrayListUnmanaged([]const u8) = .{},
+
+        fn deinit(self: *WindowEntry, allocator: std.mem.Allocator) void {
+            for (self.grid_lines.items) |text| allocator.free(text);
+            self.grid_lines.deinit(allocator);
+        }
     };
 
     window: WindowConfig = .{},
@@ -491,6 +500,7 @@ pub const Persistence = struct {
         height: i32 = 720,
         focused_session: usize = 0,
         zoomed: bool = false,
+        grid_lines: ?[]const []const u8 = null,
     };
 
     const TomlPersistenceV2 = struct {
@@ -522,7 +532,26 @@ pub const Persistence = struct {
         self.recent_folders.deinit(allocator);
         self.clearGridFontPresets(allocator);
         self.grid_font_presets.deinit(allocator);
+        for (self.windows.items) |*w| w.deinit(allocator);
         self.windows.deinit(allocator);
+    }
+
+    /// Drop window entry `idx` and what it owns.
+    pub fn removeWindowEntry(self: *Persistence, allocator: std.mem.Allocator, idx: usize) void {
+        var entry = self.windows.orderedRemove(idx);
+        entry.deinit(allocator);
+    }
+
+    /// Replace window entry `idx`'s grid lines with copies of `texts`.
+    pub fn setWindowGridLines(self: *Persistence, allocator: std.mem.Allocator, idx: usize, texts: []const []const u8) !void {
+        const lines = &self.windows.items[idx].grid_lines;
+        for (lines.items) |text| allocator.free(text);
+        lines.clearRetainingCapacity();
+        for (texts) |text| {
+            const copy = try allocator.dupe(u8, text);
+            errdefer allocator.free(copy);
+            try lines.append(allocator, copy);
+        }
     }
 
     /// Guarantee at least one window entry, synthesized from the legacy
@@ -675,12 +704,13 @@ pub const Persistence = struct {
         }
 
         if (value.windows) |wins| {
-            for (wins) |w| {
+            for (wins, 0..) |w, i| {
                 try persistence.windows.append(allocator, .{
                     .window = .{ .x = w.x, .y = w.y, .width = w.width, .height = w.height },
                     .focused_session = w.focused_session,
                     .zoomed = w.zoomed,
                 });
+                if (w.grid_lines) |texts| try persistence.setWindowGridLines(allocator, i, texts);
             }
         }
 
@@ -821,6 +851,14 @@ pub const Persistence = struct {
             try writer.print("height = {d}\n", .{w.window.height});
             try writer.print("focused_session = {d}\n", .{w.focused_session});
             try writer.print("zoomed = {}\n", .{w.zoomed});
+            if (w.grid_lines.items.len > 0) {
+                try writer.writeAll("grid_lines = [");
+                for (w.grid_lines.items, 0..) |text, idx| {
+                    if (idx != 0) try writer.writeAll(", ");
+                    try writeTomlStringToWriter(writer, text);
+                }
+                try writer.writeAll("]\n");
+            }
         }
 
         // Write [recent_folders] section as table with counts
@@ -2037,6 +2075,7 @@ test "Persistence round-trips two windows through [[windows]] and terminal_windo
     try persistence.appendTerminalEntryInWindow(allocator, "/a", null, null, false, 0, 0);
     try persistence.appendTerminalEntryInWindow(allocator, "/b", null, null, true, 1, 0);
     try persistence.appendTerminalEntryInWindow(allocator, "/c", null, null, false, 144, 1);
+    try persistence.setWindowGridLines(allocator, 1, &.{ "3x2:0.25000,0.66667:0.50000", "2x1:0.40000:" });
 
     var writer = std.Io.Writer.Allocating.init(allocator);
     defer writer.deinit();
@@ -2063,6 +2102,14 @@ test "Persistence round-trips two windows through [[windows]] and terminal_windo
     try std.testing.expectEqual(@as(usize, 1), loaded.terminal_entries.items[2].window_index);
     try std.testing.expectEqual(@as(?usize, 144), loaded.terminal_entries.items[2].persist_index);
     try std.testing.expect(loaded.terminal_entries.items[1].hidden);
+    // Grid lines are per window: only the second one has any.
+    try std.testing.expectEqual(@as(usize, 0), loaded.windows.items[0].grid_lines.items.len);
+    const lines = loaded.windows.items[1].grid_lines.items;
+    try std.testing.expectEqual(@as(usize, 2), lines.len);
+    try std.testing.expectEqualStrings("3x2:0.25000,0.66667:0.50000", lines[0]);
+    try std.testing.expectEqualStrings("2x1:0.40000:", lines[1]);
+    loaded.removeWindowEntry(allocator, 1);
+    try std.testing.expectEqual(@as(usize, 1), loaded.windows.items.len);
 }
 
 test "Persistence without window keys loads as one window holding every terminal" {

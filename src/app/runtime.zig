@@ -1398,6 +1398,32 @@ const App = struct {
         }
     }
 
+    /// Mirror each window's grid lines into its persistence entry once they
+    /// change, never mid-drag (a save per frame).
+    fn syncWindowGridLines(self: *App) void {
+        for (self.windows.items, 0..) |w, i| {
+            if (i >= self.persistence.windows.items.len) break;
+            if (w.grid_line_drag or w.grid.kept_version == w.grid_lines_synced) continue;
+            var bufs: [grid_layout.max_kept_shapes][256]u8 = undefined;
+            var texts: [grid_layout.max_kept_shapes][]const u8 = undefined;
+            const kept = w.grid.keptShapes();
+            var n: usize = 0;
+            for (kept) |entry| {
+                texts[n] = entry.format(&bufs[n]) catch |err| {
+                    log.warn("failed to format grid lines: {}", .{err});
+                    continue;
+                };
+                n += 1;
+            }
+            self.persistence.setWindowGridLines(self.allocator, i, texts[0..n]) catch |err| {
+                log.warn("failed to keep grid lines for window {d}: {}", .{ i, err });
+                continue;
+            };
+            w.grid_lines_synced = w.grid.kept_version;
+            self.persistence_dirty = true;
+        }
+    }
+
     /// Route one SDL event: app-level events are handled here, window events
     /// go to the window they name (dropped when it is gone), and windowless
     /// events go to the focused window.
@@ -1568,6 +1594,14 @@ const App = struct {
             try json.write(if (focused < w.sessions.len and w.sessions[focused].spawned) w.sessions[focused].id else null);
             try json.objectField("composer_off");
             try json.write(w.composer_component.off);
+            // The grid's lines in render pixels, outer ones included.
+            const lines = w.gridLines();
+            try json.objectField("grid");
+            try json.print("\"{d}x{d}\"", .{ w.grid.cols, w.grid.rows });
+            try json.objectField("col_lines");
+            try json.write(lines.edges(.col));
+            try json.objectField("row_lines");
+            try json.write(lines.edges(.row));
             try json.endObject();
         }
         try json.endArray();
@@ -1603,6 +1637,8 @@ const App = struct {
                 try json.write(s.agent_session_id);
                 try json.objectField("voice");
                 try json.write(@tagName(s.voice));
+                try json.objectField("pty");
+                try json.print("\"{d}x{d}\"", .{ s.pty_size.ws_col, s.pty_size.ws_row });
                 try json.endObject();
             }
         }
@@ -1943,7 +1979,7 @@ const App = struct {
         const now = std.time.milliTimestamp();
         const geometry = config_mod.WindowConfig{ .width = req.width, .height = req.height, .x = req.x, .y = req.y };
         // A move brings its own terminal, so the window opens with an empty slot 0.
-        const window = Window.create(self, &[_]config_mod.Persistence.TerminalEntry{}, geometry, 0, false, req.cwd, req.move_from == null) catch |err| {
+        const window = Window.create(self, &[_]config_mod.Persistence.TerminalEntry{}, geometry, &.{}, 0, false, req.cwd, req.move_from == null) catch |err| {
             log.err("failed to open a new window: {}", .{err});
             self.focusedWindow().ui.showToast("Could not open window", now);
             return;
@@ -1992,7 +2028,7 @@ const App = struct {
         }
         const idx = self.windowIndex(window);
         _ = self.windows.orderedRemove(idx);
-        if (idx < self.persistence.windows.items.len) _ = self.persistence.windows.orderedRemove(idx);
+        if (idx < self.persistence.windows.items.len) self.persistence.removeWindowEntry(self.allocator, idx);
         self.persistence_dirty = true;
         if (self.last_focused == window) self.last_focused = self.windows.items[0];
         log.info("closed window {d} (remaining {d})", .{ window.window_id, self.windows.items.len });
@@ -2049,6 +2085,11 @@ const App = struct {
 /// Upper bound on simultaneously open windows (sizes the per-frame slice
 /// scratch; the session pool itself grows on demand).
 pub const max_windows: usize = 8;
+/// A dragged grid line leaves every tile at least this many columns and rows.
+const min_tile_cols: c_int = 20;
+const min_tile_rows: c_int = 5;
+/// While a grid line is dragged, terminals are resized at most this often.
+const grid_line_resize_ms: i64 = 50;
 /// Cascade offset for a window opened with Cmd+Shift+N, in points.
 const new_window_offset_points: c_int = 40;
 
@@ -2251,6 +2292,12 @@ const Window = struct {
     composer_height: c_int,
     /// The quick entry this window has on its way, if any.
     quick: ?QuickEntry,
+    /// A grid line is being dragged (UiAction.MoveGridLine until `done`).
+    grid_line_drag: bool,
+    /// When the drag last resized terminals.
+    grid_line_resize_ms: i64,
+    /// `grid.kept_version` last written to this window's persistence entry.
+    grid_lines_synced: u64,
 
     /// Order: SDL window -> renderer -> fonts -> sizes -> sessions -> restore ->
     /// caches -> UI. Mirrors the pre-extraction init sequence of run().
@@ -2258,6 +2305,8 @@ const Window = struct {
         app: *App,
         restored_slice: []const config_mod.Persistence.TerminalEntry,
         geometry: config_mod.WindowConfig,
+        /// The window's grid lines from persistence (`WindowEntry.grid_lines`).
+        grid_lines: []const []const u8,
         focused_session: usize,
         zoomed: bool,
         initial_cwd: ?[]const u8,
@@ -2287,6 +2336,8 @@ const Window = struct {
         const initial_terminal_count: usize = if (initial_visible_count > 0) initial_visible_count else 1;
         const initial_dims = GridLayout.calculateDimensions(initial_terminal_count);
         self.grid.setShape(initial_dims.cols, initial_dims.rows);
+        self.grid.restoreShapes(grid_lines);
+        self.grid_lines_synced = self.grid.kept_version;
 
         const window_pos = if (geometry.x >= 0 and geometry.y >= 0)
             platform.WindowPosition{ .x = geometry.x, .y = geometry.y }
@@ -2358,14 +2409,9 @@ const Window = struct {
         const usable_width = @max(0, self.render_width - terminal_padding * 2);
         const usable_height = @max(0, self.render_height - terminal_padding * 2);
 
-        // All sessions seed at grid-cell size. The first applyTerminalLayoutIfSizeChanged
-        // promotes the focused session to full size if the initial view is Full.
-        const size = pty_mod.winsize{
-            .ws_row = initial_sizes.grid(0).rows,
-            .ws_col = initial_sizes.grid(0).cols,
-            .ws_xpixel = @intCast(usable_width),
-            .ws_ypixel = @intCast(usable_height),
-        };
+        // Each session seeds at its own tile's size (restored terminals spawn
+        // with it). The first applyTerminalLayoutIfSizeChanged promotes the
+        // focused session to full size if the initial view is Full.
 
         // Grid slots point at pool-owned sessions (App.pool keeps them alive
         // until exit) with pool-unique persist indices.
@@ -2381,7 +2427,13 @@ const Window = struct {
 
         const sessions = self.sessions;
         for (0..grid_layout.max_terminals) |i| {
-            sessions[i] = try app.allocSession(i, size);
+            const tile = initial_sizes.grid(i);
+            sessions[i] = try app.allocSession(i, .{
+                .ws_row = tile.rows,
+                .ws_col = tile.cols,
+                .ws_xpixel = @intCast(usable_width),
+                .ws_ypixel = @intCast(usable_height),
+            });
         }
 
         // Restore persisted terminals
@@ -2504,6 +2556,10 @@ const Window = struct {
 
         self.session_interaction_component = try ui_mod.SessionInteractionComponent.init(allocator, sessions, &self.font);
         try self.ui.register(self.session_interaction_component.asComponent());
+        const grid_divider = try ui_mod.grid_divider.GridDividerComponent.init(allocator);
+        try self.ui.register(grid_divider.asComponent());
+        self.grid_line_drag = false;
+        self.grid_line_resize_ms = 0;
 
         // Right-click menu of the window/terminal shortcuts; sits above the
         // interaction layer so an open menu swallows mouse/keys first.
@@ -2669,6 +2725,16 @@ const Window = struct {
     /// Where every grid tile is.
     fn gridLines(self: *const Window) grid_layout.GridLines {
         return self.grid.lines(self.render_width, self.render_height);
+    }
+
+    /// The least a grid line may leave a tile along `axis`: a few columns
+    /// (or rows) of the grid font, so no tile collapses.
+    fn minTilePx(self: *const Window, axis: grid_layout.Axis) c_int {
+        const padding = dpi.scale(renderer_mod.terminal_padding, self.ui_scale) * 2;
+        return padding + switch (axis) {
+            .col => self.grid_font.cell_width * min_tile_cols,
+            .row => self.grid_font.cell_height * min_tile_rows,
+        };
     }
 
     /// The grid font's metrics, for UI drawn onto a grid tile's rows.
@@ -4777,6 +4843,17 @@ const Window = struct {
                 self.applyTerminalLayout();
             },
             .ToggleVoice => app.toggleVoice(now),
+            .MoveGridLine => |move| {
+                self.grid_line_drag = !move.done;
+                if (self.anim_state.mode != .Grid) continue;
+                if (self.grid.moveLine(move.axis, move.line, move.px, self.render_width, self.render_height, self.minTilePx(move.axis))) {
+                    self.any_session_dirty = true;
+                }
+            },
+            .ResetGridLines => {
+                self.grid.resetLines();
+                self.any_session_dirty = true;
+            },
             .ToggleTerminalVoice => |idx| {
                 if (idx >= sessions.len or !sessions[idx].spawned) continue;
                 const session = sessions[idx];
@@ -4832,8 +4909,12 @@ const Window = struct {
             self.grid_font_scale = std.math.clamp(preset, config_mod.min_grid_font_scale, config_mod.max_grid_font_scale);
         }
 
-        const terminal_layout_changed = self.applyTerminalLayoutIfSizeChanged();
+        // While a grid line is dragged, terminals follow it at most every
+        // grid_line_resize_ms; the release sends their final size at once.
+        const drag_hold = self.grid_line_drag and now - self.grid_line_resize_ms < grid_line_resize_ms;
+        const terminal_layout_changed = !drag_hold and self.applyTerminalLayoutIfSizeChanged();
         if (terminal_layout_changed) {
+            if (self.grid_line_drag) self.grid_line_resize_ms = now;
             self.any_session_dirty = true;
             std.debug.print("Terminal layout adjusted for {s}: {d}x{d}\n", .{
                 @tagName(self.anim_state.mode),
@@ -5290,10 +5371,10 @@ pub fn run() !void {
                 try group.append(allocator, entry);
             }
             const entry = app.persistence.windows.items[k];
-            const created = Window.create(&app, group.items, entry.window, entry.focused_session, entry.zoomed, null, true) catch |err| {
+            const created = Window.create(&app, group.items, entry.window, entry.grid_lines.items, entry.focused_session, entry.zoomed, null, true) catch |err| {
                 if (k == 0) return err;
                 log.err("failed to restore window {d}: {}; its terminals stay detached in tmux", .{ k, err });
-                _ = app.persistence.windows.orderedRemove(k);
+                app.persistence.removeWindowEntry(allocator, k);
                 app.persistence_dirty = true;
                 continue;
             };
@@ -5393,6 +5474,7 @@ pub fn run() !void {
         }
         // Persist focus + zoom so the active/zoomed pane is restored on relaunch (2c).
         app.syncWindowViewState();
+        app.syncWindowGridLines();
         savePersistenceIfDirty(&app.persistence, allocator, &app.persistence_dirty);
 
         if (app.quit_teardown.isFinished()) {

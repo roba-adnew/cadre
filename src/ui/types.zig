@@ -4,7 +4,9 @@ const font_mod = @import("../font.zig");
 const colors = @import("../colors.zig");
 const font_cache = @import("../font_cache.zig");
 const geom = @import("../geom.zig");
-pub const GridLines = @import("../app/grid_layout.zig").GridLines;
+const grid_layout = @import("../app/grid_layout.zig");
+pub const GridLines = grid_layout.GridLines;
+pub const Axis = grid_layout.Axis;
 pub const Voice = @import("../voice_switch.zig").Voice;
 
 pub const SessionUiInfo = struct {
@@ -240,6 +242,19 @@ pub const UiAction = union(enum) {
     ToggleVoice: void,
     /// The composer's mic: mute the terminal at this index, or unmute it.
     ToggleTerminalVoice: usize,
+    /// A grid line dragged (grid_divider.zig): it goes to `px`, as far as the
+    /// tiles either side allow. `done` on the release.
+    MoveGridLine: GridLineMove,
+    /// Even lines again for the grid's current shape (double-click on a line).
+    ResetGridLines: void,
+};
+
+pub const GridLineMove = struct {
+    axis: Axis,
+    /// 1 = the line right of the first column (or under the first row).
+    line: usize,
+    px: c_int,
+    done: bool = false,
 };
 
 /// Persist a terminal's unsent composer draft (empty clears it).

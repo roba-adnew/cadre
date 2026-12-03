@@ -347,6 +347,15 @@ height = 900
 x = 100
 y = 50
 
+[[windows]]
+x = 100
+y = 50
+width = 1440
+height = 900
+focused_session = 0
+zoomed = false
+grid_lines = ["3x2:0.25000,0.66667:0.60000", "2x2:0.50000:0.60000"]
+
 [recent_folders]
 "/Users/me/projects/app" = 15
 "/Users/me/projects/lib" = 8
@@ -368,7 +377,8 @@ y = 50
 | `terminal_session_ids` | Session UUID for each terminal slot, or an empty string (`""`) when absent. Written alongside `terminal_agent_types` when an agent session ID was captured at quit. On next launch, Cadre writes the corresponding resume command (e.g., `claude --resume <uuid>`) to the terminal as soon as the shell is ready. |
 | `terminal_persist_indices` | Each terminal's tmux identity (`cadre-<epoch>-<index>`), so a restored terminal reattaches to its own live session instead of one derived from its grid position. `-1` = unknown. Absent in older files: terminals then reattach by position, and same-epoch graveyard sessions are spared for that one launch. |
 | `terminal_windows` | Per-terminal index of the window (into the `[[windows]]` list) the terminal was shown in. Present only when more than one window is open; absent means every terminal belongs to window 0, which is how builds without multi-window support read the file. |
-| `[[windows]]` | One table per open window, in window order: `x`, `y`, `width`, `height`, `focused_session`, `zoomed`. The first entry is mirrored into the legacy `[window]` section and top-level `focused_session`/`zoomed`, so an older build still restores every terminal into one window. Absent in older files: one window is synthesized from the legacy fields. |
+| `[[windows]]` | One table per open window, in window order: `x`, `y`, `width`, `height`, `focused_session`, `zoomed`, `grid_lines`. The first entry is mirrored into the legacy `[window]` section and top-level `focused_session`/`zoomed`, so an older build still restores every terminal into one window. Absent in older files: one window is synthesized from the legacy fields. |
+| `grid_lines` (in `[[windows]]`) | Where that window's grid lines sit, one string per grid shape it has shown: `"<cols>x<rows>:<column lines>:<row lines>"`, each line a fraction of the grid's width or height (the column line right of the first column first), comma-separated, empty for a shape with one column or one row. Dragging a line updates its shape's entry; a shape shown for the first time takes the column lines of the shape before it when the column count is the same (rows likewise) and even lines otherwise; double-clicking a line resets that shape to even. A missing or unreadable entry means even lines. Absent in older files. |
 | `terminal_hidden` | Per-terminal boolean: `true` for terminals hidden from the grid (⌘J) at quit time, restored as spawned-but-hidden (revealed via ⌘⇧J). Present only when at least one terminal is hidden; absent means all visible. |
 | `[window]` | Last window position and dimensions |
 | `[recent_folders]` | Directory visit counts (up to 10 entries, sorted by frequency for `Cmd+O` overlay) |

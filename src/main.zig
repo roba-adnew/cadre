@@ -42,6 +42,7 @@ test {
     _ = @import("ui/components/context_menu.zig");
     _ = @import("os/host.zig");
     _ = @import("ui/components/composer.zig");
+    _ = @import("ui/components/grid_divider.zig");
     _ = @import("voice_switch.zig");
     _ = @import("ui/components/composer_view.zig");
     _ = @import("platform/macos_hotkey.zig");

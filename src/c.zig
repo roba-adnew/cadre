@@ -77,6 +77,8 @@ pub const SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE: [*:0]const u8 = c_import.SDL_HINT_
 pub const SDL_SetCursor = c_import.SDL_SetCursor;
 pub const SDL_CreateSystemCursor = c_import.SDL_CreateSystemCursor;
 pub const SDL_DestroyCursor = c_import.SDL_DestroyCursor;
+pub const SDL_GetCursor = c_import.SDL_GetCursor;
+pub const SDL_GetDefaultCursor = c_import.SDL_GetDefaultCursor;
 
 pub const SDL_INIT_VIDEO = c_import.SDL_INIT_VIDEO;
 pub const SDL_BLENDMODE_BLEND = c_import.SDL_BLENDMODE_BLEND;
@@ -120,8 +122,11 @@ pub const SDL_SYSTEM_CURSOR_POINTER = c_import.SDL_SYSTEM_CURSOR_POINTER;
 /// On macOS SDL maps this to NSCursor.closedHandCursor (no native four-arrow
 /// move cursor exists there) — used as the drag-reorder "fist".
 pub const SDL_SYSTEM_CURSOR_MOVE = c_import.SDL_SYSTEM_CURSOR_MOVE;
+pub const SDL_SYSTEM_CURSOR_EW_RESIZE = c_import.SDL_SYSTEM_CURSOR_EW_RESIZE;
+pub const SDL_SYSTEM_CURSOR_NS_RESIZE = c_import.SDL_SYSTEM_CURSOR_NS_RESIZE;
 pub const SDL_GetModState = c_import.SDL_GetModState;
 pub const SDL_GetGlobalMouseState = c_import.SDL_GetGlobalMouseState;
+pub const SDL_GetMouseState = c_import.SDL_GetMouseState;
 pub const SDL_Scancode = c_import.SDL_Scancode;
 pub const SDL_SCANCODE_HOME = c_import.SDL_SCANCODE_HOME;
 pub const SDL_SCANCODE_END = c_import.SDL_SCANCODE_END;

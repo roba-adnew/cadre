@@ -9,6 +9,8 @@ const log = std.log.scoped(.grid_layout);
 
 pub const max_grid_size: usize = 12;
 pub const max_terminals: usize = max_grid_size * max_grid_size;
+/// Grid shapes a window keeps lines for (there are 24 `calculateDimensions` can pick).
+pub const max_kept_shapes: usize = 32;
 
 /// Represents a position in the grid (column, row).
 pub const GridPosition = struct {
@@ -198,8 +200,10 @@ pub const GridLayout = struct {
     /// The current shape's lines (see `setShape`).
     current: ShapeSplits = .{},
     /// Each shape this window has shown, with its lines as they were last.
-    shapes: [32]ShapeSplits = undefined,
+    shapes: [max_kept_shapes]ShapeSplits = undefined,
     shape_count: usize = 0,
+    /// Bumped whenever the kept lines change (persistence watches it).
+    kept_version: u64 = 0,
 
     pub const animation_duration_ms: i64 = 300;
     /// Drag-reorder re-slots are one-cell hops committed live mid-drag; the
@@ -392,6 +396,7 @@ pub const GridLayout = struct {
     /// Keep `entry` as its shape's lines, replacing what was kept for that
     /// shape. Full, the shape kept longest ago makes room.
     pub fn remember(self: *GridLayout, entry: ShapeSplits) void {
+        self.kept_version += 1;
         for (self.shapes[0..self.shape_count]) |*s| {
             if (s.cols == entry.cols and s.rows == entry.rows) {
                 s.* = entry;
@@ -404,6 +409,19 @@ pub const GridLayout = struct {
         }
         self.shapes[self.shape_count] = entry;
         self.shape_count += 1;
+    }
+
+    /// Bring back lines an earlier run kept (`ShapeSplits.format` texts). The
+    /// current shape takes its kept lines at once.
+    pub fn restoreShapes(self: *GridLayout, texts: []const []const u8) void {
+        for (texts) |text| {
+            const entry = ShapeSplits.parse(text) orelse {
+                log.warn("ignoring unreadable grid lines \"{s}\"", .{text});
+                continue;
+            };
+            self.remember(entry);
+            if (entry.cols == self.cols and entry.rows == self.rows) self.current = entry;
+        }
     }
 
     /// Every shape whose lines are kept, for persistence.
@@ -609,6 +627,18 @@ test "setShape keeps each shape's lines and seeds a new shape from the one befor
     try std.testing.expectEqual(@as(c_int, 400), grid.lines(1200, 900).xs[1]);
     grid.setShape(3, 2);
     try std.testing.expectEqual(@as(c_int, 300), grid.lines(1200, 800).xs[1]);
+}
+
+test "restoreShapes brings back kept lines, the current shape's at once" {
+    var grid = try GridLayout.init(std.testing.allocator);
+    defer grid.deinit();
+    grid.setShape(3, 2);
+    grid.restoreShapes(&.{ "3x2:0.25000,0.50000:0.75000", "nonsense", "2x2:0.50000:0.25000" });
+    const l32 = grid.lines(1200, 800);
+    try std.testing.expectEqual(@as(c_int, 300), l32.xs[1]);
+    try std.testing.expectEqual(@as(c_int, 600), l32.ys[1]);
+    grid.setShape(2, 2);
+    try std.testing.expectEqual(@as(c_int, 200), grid.lines(1200, 800).ys[1]);
 }
 
 test "moveLine keeps every tile at least the minimum" {

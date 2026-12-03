@@ -35,6 +35,7 @@ Cadre solves this with a grid view that keeps all your agents visible, with **st
 - **Live session persistence (experimental)** — when `tmux` is installed, each shell runs inside a detached tmux session by default, so agents *survive* an Cadre restart and reattach with full in-memory context instead of being resumed from a transcript. See [Configuration](docs/configuration.md#persistent-agent-sessions) and ADR-015 for details and current limitations.
 - **Dynamic grid** — starts with a single terminal in full view; press ⌘N to add a terminal after the current one, and closing terminals compacts the grid forward
 - **Grid view** — keep all agents visible simultaneously; single-click a pane to move focus to it (no shell is spawned; if the program in it uses the mouse, like Claude Code or vim, the click reaches it too, so you can click Claude's messages and buttons without expanding the tile), double-click to expand it to full screen; double-click a focused pane to return to the grid (works even over mouse-tracking programs like Claude/vim)
+- **Resize grid tiles** — drag a line between tiles to resize them: a column line runs the grid's full height and a row line its full width, and the terminals on both sides reflow as you drag. The pointer turns into a resize arrow over a line; double-click a line to split that grid back evenly. No tile can be dragged smaller than a few columns and rows. Each grid shape (3x2, 3x3, …) remembers its own lines per window, across restarts; a shape you reach for the first time keeps the column lines of the one you came from when it has as many columns (rows likewise)
 - **Drag to reorder** — press and hold a grid tile (~¼s without moving), then drag: as soon as the cursor crosses into another tile, tiles slide springboard-style to make room (only the tiles between the old and new slot shift). Release to drop, Esc to snap the tile back to where it started. The arrangement survives closing terminals and app restarts; a revealed hidden terminal joins at the end of the grid rather than disturbing your arrangement. Moving the pointer right away instead selects text as usual, and Cmd+Click still opens links Keep dragging past the window edge: release on empty screen to open that terminal in a new window at the drop point, or release over another Cadre window to move it there, landing on the slot under the pointer (the target outlines the slot while you hover). A window emptied by a drag closes itself. A window's only terminal (shown full-size) can be dragged out the same way: hold still briefly, then drag.
 - **Find in terminal** (⌘F) — search the focused pane's scrollback and visible screen (case-insensitive substring); the current match is highlighted and the view scrolls to it. Enter/Shift+Enter (or ↑/↓) jump between matches, the counter shows position (e.g. `3/12`), and Esc clears the search and returns to the live prompt
 - **Worktree picker** (⌘T) — quickly `cd` into git worktrees for parallel agent work on separate branches; new worktrees are created outside the repo tree (configurable via `[worktree]` in `config.toml`) with automatic post-create initialization
@@ -165,14 +166,16 @@ On success it returns structured content with `status: "closed"` and the `sessio
 ```json
 {
   "voice": true,
-  "windows": [{ "index": 0, "focused": true, "view": "Grid", "focused_session": 7, "composer_off": false }],
+  "windows": [{ "index": 0, "focused": true, "view": "Grid", "focused_session": 7, "composer_off": false,
+                 "grid": "3x2", "col_lines": [0, 720, 1640, 2880], "row_lines": [0, 1000, 1800] }],
   "sessions": [
     { "id": 7, "name": "campaigner", "window": 0, "slot": 2, "hidden": false, "dead": false,
       "cwd": "/Users/me/repos/kimoyo", "tmux_session": "cadre-<epoch>-7", "claude_live": true,
-      "agent": "claude", "agent_session_id": "ef9d307e-…", "voice": "on" }
+      "agent": "claude", "agent_session_id": "ef9d307e-…", "voice": "on", "pty": "141x62" }
   ]
 }
 ```
+Each window's `col_lines`/`row_lines` are its grid lines in render pixels, the outer ones included, and each session's `pty` is its terminal size (columns x rows).
 `sessions` lists every open terminal in grid order, window by window. `id` is the terminal's `CADRE_SESSION_ID`, the `session_id` the other tools take. `name` is the agent's name as Cadre lists it (the hidden-terminals switcher shows `shell` where it is `null`): from Claude's terminal title, or, when the title isn't Claude's (a `claude attach` view of a background session), from the rule over Claude's input box. `voice` is the global readout switch, and each session's `voice` is `on`, `silenced` or `muted`.
 
 `cadre snapshot [window]` saves that window's next frame (default: the focused window) as a PNG and prints its path (`cadre-snapshot-<window>.png` beside the control socket, overwritten each time). Cadre reads back its own drawing, so there is no Screen Recording prompt, and it works for a hidden test instance too. It holds SDL's drawing only: the composer's native text view and the quick entry panel are not in it.
