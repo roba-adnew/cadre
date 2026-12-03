@@ -1191,6 +1191,9 @@ const QuickEntry = struct {
     text: ?[]const u8 = null,
     /// Since when Claude's input box has been on that terminal's screen.
     box_since_ms: ?i64 = null,
+    /// Sent from Chrome: handed to Dispatch once the text has gone, when its
+    /// Claude is up and named (Dispatch finds agents by name).
+    dispatch: bool = false,
 };
 
 /// What the quick entry's terminal runs once its shell is up, followed by
@@ -1198,7 +1201,10 @@ const QuickEntry = struct {
 const quick_entry_command = "claude";
 /// What a quick entry's agent is called (the session name Claude shows in its
 /// title, so the name on the terminal too). See `freeAgentName`.
-const quick_entry_agent_name = "rando";
+const quick_entry_agent_name = "brobro";
+/// Typed into Claude's input before the text is pasted: every quick entry is
+/// for the brobro skill (kimoyo's `.claude/skills/brobro`).
+const quick_entry_skill = "/brobro ";
 
 /// A name for a new agent: `base`, or `base` with a number after it
 /// (`base-1`, `base-2`, ...) when a terminal's agent already goes by it.
@@ -2881,7 +2887,8 @@ const Window = struct {
     /// Return in the quick entry panel: bring Cadre forward on the terminal
     /// started for it, in a window of its own, and send `text` (owned) to its
     /// Claude, now or as soon as it is up. With no window to spare it opens in
-    /// full view in this window's grid instead.
+    /// full view in this window's grid instead. Sent from Chrome, Cadre stays
+    /// behind and Dispatch's side panel shows it (`QuickEntry.dispatch`).
     fn submitQuickEntry(self: *Window, text: []const u8, now: i64) void {
         const quick = if (self.quick) |*q| q else {
             self.app.allocator.free(text);
@@ -2890,6 +2897,12 @@ const Window = struct {
         quick.text = text;
         const session_id = quick.session_id;
         const idx = findSessionIndexById(self.sessions, session_id) orelse return self.tickQuickEntry(now);
+        // Sent from Chrome: Dispatch's side panel there shows the agent, so
+        // Cadre stays behind and the terminal stays out of the grid.
+        if (hotkey.dispatchable()) {
+            quick.dispatch = true;
+            return self.tickQuickEntry(now);
+        }
         const home = self.app.openQuickEntryWindow(self, idx) orelse blk: {
             self.revealInGrid(idx);
             // The reveal sorted it into the grid: look it up again.
@@ -2935,9 +2948,16 @@ const Window = struct {
         // never starts holds the text until the next quick entry shelves it.
         const text = quick.text orelse return quick_panel.setReady(ready);
         if (!ready) return;
+        const dispatch = quick.dispatch;
         self.quick = null;
         defer allocator.free(text);
+        defer if (dispatch) hotkey.handToDispatch(session.persist_index);
         log.info("quick entry: sending {d} bytes to session {d}", .{ text.len, session.id });
+        // Typed, not pasted with the text: Claude Code folds a long paste into
+        // "[Pasted text #N]", and then doesn't see a command at its start.
+        session.sendInput(quick_entry_skill) catch |err| {
+            log.warn("quick entry: failed to type {s}: {}", .{ quick_entry_skill, err });
+        };
         // The composer's Enter: one bracketed paste, then Return.
         terminal_actions.pasteText(session, allocator, text, self.session_interaction_component) catch |err| {
             log.warn("quick entry paste failed: {}", .{err});

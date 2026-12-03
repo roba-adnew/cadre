@@ -259,7 +259,9 @@ Notes:
 
 - macOS on Apple silicon only. The shortcut is fixed; it is the one Claude Desktop uses for its own quick entry, so turn that off there (Claude Desktop's settings) or both apps will answer.
 - Cadre listens for modifier-key changes only. At launch, `~/Library/Logs/Cadre/cadre.log` records `quick entry shortcut installed` together with whether Cadre holds the Accessibility permission, and it records `quick entry shortcut fired` on each double tap. If the shortcut is installed but never fires and the permission is not granted, grant it under System Settings → Privacy & Security → Accessibility and relaunch.
-- The agent is named `rando` (`claude --name rando`), or `rando-1`, `rando-2`, … when the agent in one of Cadre's terminals already has that name. The name shows in the terminal's title, in the hidden-terminals switcher and in Claude's `/resume` list.
+- The agent is named `brobro` (`claude --name brobro`), or `brobro-1`, `brobro-2`, … when the agent in one of Cadre's terminals already has that name. The name shows in the terminal's title, in the hidden-terminals switcher and in Claude's `/resume` list.
+- What you wrote is sent as `/brobro <your text>`: it runs the `brobro` skill, so the folder must have it (kimoyo's `.claude/skills/brobro`). Elsewhere Claude answers that it knows no such command.
+- Sent while Chrome is the app in front, with Cadre Dispatch installed: Cadre stays behind and Dispatch's side panel on that tab shows the agent. Cadre asks Dispatch's host (`host.sh --open <id>`); when the tab has no panel, it presses Control+Shift+D in Chrome, Dispatch's shortcut for its toolbar icon (set it under "Activate the extension" at `chrome://extensions/shortcuts` if Chrome didn't take Dispatch's suggestion). The terminal stays hidden in Cadre (⌘⇧J lists it).
 - A folder Claude has not been run in before first asks whether you trust it; your text is sent once you have answered and Claude's input box is up.
 - Changes take effect on the next launch.
 

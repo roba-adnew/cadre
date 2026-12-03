@@ -8,7 +8,8 @@
 // ui/components/composer_view.zig.
 //
 // Also bringing Cadre in front of whatever app the user is in, for when a
-// quick entry is sent.
+// quick entry is sent, or, when that app is Chrome, handing the entry to Cadre
+// Dispatch's side panel there instead (~/Documents/repos/cadre-dispatch).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -91,12 +92,29 @@ pub fn bringForward(window: *c_sdl.SDL_Window) void {
     Impl.bringForward(window);
 }
 
+/// Whether a quick entry sent now goes to Cadre Dispatch's side panel instead
+/// of a Cadre window: Chrome is the app in front and Dispatch is installed.
+pub fn dispatchable() bool {
+    return Impl.dispatchable();
+}
+
+/// Have Dispatch's side panel on Chrome's tab in front show the agent in the
+/// terminal whose tmux name ends in `persist_index`, so its answer is read
+/// there and Cadre stays behind. On a thread of its own; failures are logged.
+pub fn handToDispatch(persist_index: usize) void {
+    Impl.handToDispatch(persist_index);
+}
+
 const None = struct {
     fn install(_: Wake) void {}
     fn take() bool {
         return false;
     }
     fn bringForward(_: *c_sdl.SDL_Window) void {}
+    fn dispatchable() bool {
+        return false;
+    }
+    fn handToDispatch(_: usize) void {}
 };
 
 const AppKit = struct {
@@ -188,6 +206,92 @@ const AppKit = struct {
 
     fn sharedApp() Id {
         return send(Id, cls("NSApplication"), "sharedApplication", .{});
+    }
+
+    extern "c" fn CGEventCreateKeyboardEvent(source: ?*anyopaque, key: u16, down: bool) ?*anyopaque;
+    extern "c" fn CGEventSetFlags(event: *anyopaque, flags: u64) void;
+    extern "c" fn CGEventPostToPid(pid: i32, event: *anyopaque) void;
+    extern "c" fn CFRelease(object: *anyopaque) void;
+    const kvk_ansi_d: u16 = 0x02;
+    const cg_flag_shift: u64 = 0x20000; // kCGEventFlagMaskShift
+    const cg_flag_control: u64 = 0x40000; // kCGEventFlagMaskControl
+
+    fn dispatchable() bool {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        return chromeInFront() != null and dispatchHost(&buf) != null;
+    }
+
+    fn handToDispatch(persist_index: usize) void {
+        const thread = std.Thread.spawn(.{}, askDispatch, .{persist_index}) catch |err| {
+            log.warn("quick entry: couldn't hand session {d} to Dispatch: {}", .{ persist_index, err });
+            return;
+        };
+        thread.detach();
+    }
+
+    /// Dispatch's native host, as installed by its install.sh.
+    fn dispatchHost(buf: []u8) ?[]const u8 {
+        const home = std.posix.getenv("HOME") orelse return null;
+        const host = std.fmt.bufPrint(buf, "{s}/Library/Application Support/cadre-dispatch/host.sh", .{home}) catch return null;
+        std.fs.accessAbsolute(host, .{}) catch return null;
+        return host;
+    }
+
+    /// Chrome's pid, while it is the app in front.
+    fn chromeInFront() ?i32 {
+        const pool = objc.Pool.push();
+        defer pool.pop();
+        const front = send(Id, send(Id, cls("NSWorkspace"), "sharedWorkspace", .{}), "frontmostApplication", .{});
+        const bundle = send(?[*:0]const u8, send(Id, front, "bundleIdentifier", .{}), "UTF8String", .{}) orelse return null;
+        if (!std.mem.eql(u8, std.mem.span(bundle), "com.google.Chrome")) return null;
+        return send(i32, front, "processIdentifier", .{});
+    }
+
+    /// On its own thread: `host.sh --open <id>` exits 0 when a panel on the
+    /// tab in front switched to the agent, and 2 when that tab has no panel
+    /// (the request then waits for the next one to open).
+    // ponytail: a Dispatch that fails leaves the agent hidden (Cmd+Shift+J
+    // lists it); report back to the frame loop if that happens in practice.
+    fn askDispatch(persist_index: usize) void {
+        const allocator = std.heap.c_allocator;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const host = dispatchHost(&buf) orelse return;
+        var id_buf: [20]u8 = undefined;
+        const id = std.fmt.bufPrint(&id_buf, "{d}", .{persist_index}) catch |err| {
+            log.warn("quick entry: session id {d} doesn't fit: {}", .{ persist_index, err });
+            return;
+        };
+        const result = std.process.Child.run(.{ .allocator = allocator, .argv = &.{ host, "--open", id } }) catch |err| {
+            log.warn("quick entry: Dispatch's host didn't run: {}", .{err});
+            return;
+        };
+        defer allocator.free(result.stdout);
+        defer allocator.free(result.stderr);
+        const code: u32 = switch (result.term) {
+            .Exited => |exit| exit,
+            else => 255,
+        };
+        switch (code) {
+            0 => log.info("quick entry: session {d} is in Dispatch's side panel", .{persist_index}),
+            2 => pressDispatchShortcut(),
+            else => log.warn("quick entry: Dispatch's host failed ({d}): {s}", .{ code, std.mem.trim(u8, result.stderr, " \n") }),
+        }
+    }
+
+    /// Chrome opens a side panel only for the user's own click or key, so the
+    /// key is pressed for them: Dispatch's shortcut for its toolbar icon
+    /// (`_execute_action` in its manifest), to Chrome alone, while it is in front.
+    // ponytail: Control+Shift+D is hard-coded here and in Dispatch's manifest;
+    // a key rebound at chrome://extensions/shortcuts breaks this.
+    fn pressDispatchShortcut() void {
+        const pid = chromeInFront() orelse return log.info("quick entry: Chrome is no longer in front; Dispatch's panel not opened", .{});
+        for ([_]bool{ true, false }) |down| {
+            const event = CGEventCreateKeyboardEvent(null, kvk_ansi_d, down) orelse return log.warn("quick entry: couldn't make Dispatch's key press", .{});
+            defer CFRelease(event);
+            CGEventSetFlags(event, cg_flag_control | cg_flag_shift);
+            CGEventPostToPid(pid, event);
+        }
+        log.info("quick entry: pressed Dispatch's shortcut in Chrome", .{});
     }
 };
 

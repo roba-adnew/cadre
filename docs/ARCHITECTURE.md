@@ -361,8 +361,8 @@ runtime main loop: hotkey.take() -> App.openQuickEntry -> Window.openQuickEntry
     | quick_panel.show(): a non-activating NSPanel near the bottom of the
     |   screen the pointer is on, the keyboard in its NSTextView, the app
     |   underneath still the active one
-    | last free slot: resume_cmd = "claude --name rando" (freeAgentName:
-    |   "rando-1", ... when a terminal's agent has the name), hidden = true,
+    | last free slot: resume_cmd = "claude --name brobro" (freeAgentName:
+    |   "brobro-1", ... when a terminal's agent has the name), hidden = true,
     |   ensureSpawnedFresh([quick_entry] directory), compactSessions
     |   (parked off-grid like a Cmd+J terminal: no tile moves, no PTY resizes)
     | Window.quick = { session id }
@@ -375,14 +375,28 @@ Return / Esc in the panel (the text view's delegate: orderOut, pending event,
     | SDL wake event) -> main loop: quick_panel.take() -> App.handleQuickPanel
     v
 submit: Window.submitQuickEntry                cancel: Window.cancelQuickEntry
+    | Chrome in front and Cadre Dispatch           |
+    |   installed (hotkey.dispatchable): only      |
+    |   Window.quick.dispatch = true; the terminal |
+    |   stays hidden, Cadre behind. Once the text  |
+    |   is sent (Claude up and named, which        |
+    |   Dispatch looks agents up by):              |
+    |   hotkey.handToDispatch, on a thread:        |
+    |   `host.sh --open <persist_index>`; exit 2   |
+    |   (no panel on the front tab) ->             |
+    |   Control+Shift+D posted to Chrome's pid     |
+    |   (Dispatch's _execute_action shortcut)      |
+    | otherwise:                                   |
     | App.openQuickEntryWindow: moveSession into   | closeQuickEntryTerminal: despawn,
     |   a new window of its own; Window.quick      |   hidden = false, compactSessions
     |   moves with it (at max_windows: revealInGrid| (the app underneath never lost its
     |   + showFull in the source window instead)   |  place: nothing to hand back)
     | hotkey.bringForward (unhide, activate)
     | text kept in Window.quick until ready,
-    |   then terminal_actions.pasteText + Return
-    |   (the composer's Enter)
+    |   then "/brobro " typed (a long paste folds
+    |   into "[Pasted text #N]", which hides a
+    |   command), terminal_actions.pasteText +
+    |   Return (the composer's Enter)
 ```
 
 The panel is the one piece of UI outside every window's `UiRoot`: it is a
