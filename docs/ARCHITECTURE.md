@@ -357,15 +357,18 @@ platform/macos_hotkey.zig: DoubleTap.feed
     | -> pending flag + SDL wake event
     v
 runtime main loop: hotkey.take() -> App.openQuickEntry -> Window.openQuickEntry
-    | (the window last used; Cadre is NOT brought forward)
+    | (Cadre is NOT brought forward)
+    | App.quickEntryAgent: a terminal in any window whose agent is named
+    |   "brobro-random" (agentNamed) and still runs (agentInForeground)
+    |   -> that terminal's window; Window.quick = { its id, reused }
     | quick_panel.show(): a non-activating NSPanel near the bottom of the
     |   screen the pointer is on, the keyboard in its NSTextView, the app
     |   underneath still the active one
-    | last free slot: resume_cmd = "claude --name brobro" (freeAgentName:
-    |   "brobro-1", ... when a terminal's agent has the name), hidden = true,
+    | none running: in the window last used, last free slot:
+    |   resume_cmd = "claude --name brobro-random", hidden = true,
     |   ensureSpawnedFresh([quick_entry] directory), compactSessions
     |   (parked off-grid like a Cmd+J terminal: no tile moves, no PTY resizes)
-    | Window.quick = { session id }
+    |   Window.quick = { session id }
     v
 Window.tickQuickEntry (each frame while Window.quick is set)
     | prompt_box.onScreen(that terminal) held for quick_entry_settle_ms
@@ -393,10 +396,12 @@ submit: Window.submitQuickEntry                cancel: Window.cancelQuickEntry
     |   + showFull in the source window instead)   |  place: nothing to hand back)
     | hotkey.bringForward (unhide, activate)
     | text kept in Window.quick until ready,
-    |   then "/brobro " typed (a long paste folds
-    |   into "[Pasted text #N]", which hides a
-    |   command), terminal_actions.pasteText +
-    |   Return (the composer's Enter)
+    |   then, to a terminal started for it only,
+    |   "/brobro " typed (a long paste folds into
+    |   "[Pasted text #N]", which hides a command),
+    |   terminal_actions.pasteText + Return (the
+    |   composer's Enter). A reused terminal that
+    |   is visible gets showFull, not a move.
 ```
 
 The panel is the one piece of UI outside every window's `UiRoot`: it is a
