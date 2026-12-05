@@ -28,6 +28,9 @@ pub const SessionUiInfo = struct {
     agent_name: ?[]const u8 = null,
     /// Claude Code is running in this pane right now (its title is up).
     claude_live: bool = false,
+    /// Claude's id for this pane's conversation (from its SessionStart hook),
+    /// for its prompt history. Borrows the session-owned string.
+    claude_session: ?[]const u8 = null,
     /// Claude is waiting on a permission/input answer (see
     /// `SessionViewState.approval_pending`; viewing the pane doesn't clear it).
     approval_pending: bool = false,

@@ -87,6 +87,7 @@ pub fn makeUiHost(
             // from Claude Code's /rename); borrows the session-owned string.
             .agent_name = session.title,
             .claude_live = claude_live,
+            .claude_session = if (session.agent_kind == .claude) session.agent_session_id else null,
             .approval_pending = if (i < views.len) views[i].approval_pending else false,
             .persist_index = session.persist_index,
             .voice = session.voice,

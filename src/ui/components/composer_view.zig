@@ -212,8 +212,21 @@ const AppKitView = struct {
             fl(rect.h) / scale.y,
         };
         if (std.mem.eql(f64, &frame, &self.frame)) return;
+        const resized = frame[2] != self.frame[2] or frame[3] != self.frame[3];
         self.frame = frame;
         send(void, self.scroll, "setFrame:", .{ frame[0], frame[1], frame[2], frame[3] });
+        if (resized) self.revealCaret();
+    }
+
+    /// Text from the top, or, when it doesn't all fit, the caret in view. A box
+    /// grown to fit its text (a recalled prompt, a draft loaded) otherwise keeps
+    /// the offset it scrolled to while smaller, which cuts the top off.
+    fn revealCaret(self: *AppKitView) void {
+        const clip = send(Id, self.scroll, "contentView", .{});
+        send(void, clip, "scrollToPoint:", .{ @as(f64, 0), @as(f64, 0) });
+        const caret = send(NSRange, self.text, "selectedRange", .{});
+        send(void, self.text, "scrollRangeToVisible:", .{ caret.loc, caret.len });
+        send(void, self.scroll, "reflectScrolledClipView:", .{clip});
     }
 
     pub fn setHidden(self: *AppKitView, hidden: bool) void {

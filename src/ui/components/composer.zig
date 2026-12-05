@@ -6,8 +6,12 @@
 // AppKit text view (composer_view.zig) where the user writes and edits freely;
 // Enter hands the whole text to the terminal as one bracketed paste followed by
 // Return (UiAction.ComposerSubmit). Keys Claude itself needs (Esc, Ctrl chords,
-// Tab/Shift+Tab, PgUp/PgDn, and arrows/Enter while the box is empty) still go
-// to the terminal.
+// Tab/Shift+Tab, PgUp/PgDn, and Left/Right/Enter while the box is empty) still
+// go to the terminal. Up and Down are a shell's history in the box, read from
+// Claude's own (app/prompt_history.zig): Up from an empty box brings back the
+// last prompt, Up again an older one, Down a newer one and then the empty box.
+// Down from the empty box steps aside for Claude's own input (its "/" menu),
+// and Down from Claude's input, empty, brings the box back.
 //
 // The box sits on Claude's own input box (`SessionUiInfo.prompt_box`), in full
 // view and on the focused grid tile, in the terminal's font and colours, so the
@@ -25,7 +29,8 @@
 // installed; the switch for every terminal at once is the voice pill.
 //
 // The box would hide anything in Claude's own input, so while that input holds
-// text (a message recalled with the up arrow, something typed or pasted there)
+// text (something typed or pasted there, or a message Claude recalled for an up
+// arrow the box had no history for)
 // the composer steps aside the same way, and comes back once it is empty.
 // Images attached there are the exception: with nothing but Claude's
 // "[Image #1]" tokens in the input, the box starts right of them and the draft
@@ -49,6 +54,7 @@ const view_mod = @import("composer_view.zig");
 const renderer_mod = @import("../../render/renderer.zig");
 const easing = @import("../../anim/easing.zig");
 const icons = @import("../../gfx/icons.zig");
+const prompt_history = @import("../../app/prompt_history.zig");
 
 const log = std.log.scoped(.composer);
 
@@ -162,7 +168,8 @@ pub fn routeKeyDown(key: c.SDL_Keycode, mod: c.SDL_Keymod, has_text: bool, compo
     }
     return switch (key) {
         c.SDLK_ESCAPE, c.SDLK_TAB, c.SDLK_PAGEUP, c.SDLK_PAGEDOWN => .terminal,
-        // Empty box: arrows drive Claude's menus/history and Shift+Arrow pane nav.
+        // Empty box: arrows drive Claude's menus and Shift+Arrow pane nav (plain
+        // Up/Down are the box's history first: `historyKey`).
         c.SDLK_UP, c.SDLK_DOWN, c.SDLK_LEFT, c.SDLK_RIGHT, c.SDLK_HOME, c.SDLK_END => if (has_text) .composer else .terminal,
         else => .composer,
     };
@@ -477,6 +484,8 @@ pub const ComposerComponent = struct {
     theme_key: ?[2]c.SDL_Color = null,
     /// Unsent text of panes not currently shown, by persist_index.
     drafts: std.AutoHashMapUnmanaged(usize, []u8) = .empty,
+    /// Claude's past prompts while Up/Down walk them (`historyKey`).
+    recall: ?Recall = null,
     /// Edited since the draft was last handed to the runtime to persist.
     persist_pending: bool = false,
     last_edit_ms: i64 = 0,
@@ -510,6 +519,8 @@ pub const ComposerComponent = struct {
     };
 
     const Slide = struct { from: f32, to: f32, start_ms: i64 };
+    /// Newest first (`prompt_history.load`); `at` is the one in the box.
+    const Recall = struct { entries: [][]u8, at: usize = 0 };
     /// The terminal's voice switch: talking, quiet because voice is off
     /// everywhere (the voice pill), or muted on its own.
     const Mic = types.Voice;
@@ -546,6 +557,14 @@ pub const ComposerComponent = struct {
                 return true;
             }
         }
+        // Down from Claude's own empty input brings the box back, the way Down
+        // from the empty box sent it away.
+        if (event.type == c.SDL_EVENT_KEY_DOWN and event.key.key == c.SDLK_DOWN and plainKey(event.key.mod) and self.canComeBack()) {
+            log.info("composer back with the down arrow (session {d})", .{self.session});
+            self.user_hidden = false;
+            self.first_frame.markTransition();
+            return true;
+        }
         if (!self.visible) return false;
         const view = &(self.view orelse return false);
         switch (event.type) {
@@ -558,6 +577,9 @@ pub const ComposerComponent = struct {
                 // Nothing in the box to delete: Backspace takes off the last
                 // image attached in Claude's input, left of the box.
                 if (key == c.SDLK_BACKSPACE and view.textLength() == 0 and self.imagesAttached()) return false;
+                if (plainKey(mod) and (key == c.SDLK_UP or key == c.SDLK_DOWN) and !view.hasMarkedText()) {
+                    if (self.historyKey(host, view, key == c.SDLK_UP)) return true;
+                }
                 switch (routeKeyDown(key, mod, view.textLength() > 0, view.hasMarkedText())) {
                     .terminal => return false,
                     .submit => return self.submit(host, out),
@@ -665,10 +687,82 @@ pub const ComposerComponent = struct {
             return true;
         };
         view.setText(self.allocator, "");
+        self.endRecall();
         // Sent: clear the persisted copy so it doesn't come back after a restart.
         self.persist_pending = true;
         self.persistDraft(view, out);
         return true;
+    }
+
+    /// Up and Down in the box, like a shell's history (see the top of this
+    /// file). False: the key goes on as usual, moving through text the user
+    /// has typed, or to Claude when it has no prompts on record for the pane.
+    /// ponytail: a recalled prompt is walked past with Up/Down even when it
+    /// spans lines; editing it (or a click and an arrow) moves the cursor again.
+    fn historyKey(self: *ComposerComponent, host: *const types.UiHost, view: *ComposerView, up: bool) bool {
+        if (self.recalled(view)) |recall| {
+            if (up) {
+                if (recall.at + 1 < recall.entries.len) recall.at += 1;
+            } else if (recall.at == 0) {
+                self.endRecall();
+                view.setText(self.allocator, "");
+                return true;
+            } else recall.at -= 1;
+            view.setText(self.allocator, recall.entries[recall.at]);
+            return true;
+        }
+        if (view.textLength() > 0) return false;
+        if (!up) {
+            log.info("composer stepped aside with the down arrow (session {d})", .{self.session});
+            if (self.inline_mode) {
+                self.user_hidden = true;
+                self.forced_on = false;
+            } else self.focusTerminal(view);
+            self.first_frame.markTransition();
+            return true;
+        }
+        self.endRecall();
+        const info = host.sessions[host.focused_session];
+        const entries = prompt_history.load(self.allocator, info.claude_session, info.cwd_path) catch |err| {
+            log.warn("failed to read Claude's prompt history: {}", .{err});
+            return false;
+        };
+        if (entries.len == 0) {
+            prompt_history.free(self.allocator, entries);
+            return false;
+        }
+        self.recall = .{ .entries = entries };
+        view.setText(self.allocator, entries[0]);
+        return true;
+    }
+
+    fn plainKey(mod: c.SDL_Keymod) bool {
+        return mod & (c.SDL_KMOD_GUI | c.SDL_KMOD_CTRL | c.SDL_KMOD_ALT | c.SDL_KMOD_SHIFT) == 0;
+    }
+
+    /// Turned off on an input box that is up, with nothing typed in Claude's
+    /// own input and Claude's keyboard on it (not on its agent list).
+    fn canComeBack(self: *const ComposerComponent) bool {
+        if (!self.user_hidden or self.toggle_rect == null) return false;
+        const spot = self.spot orelse return false;
+        return !spot.typed and !spot.away;
+    }
+
+    /// The prompt walk under way, while the box still shows its prompt unedited.
+    fn recalled(self: *ComposerComponent, view: *ComposerView) ?*Recall {
+        const recall = if (self.recall) |*r| r else return null;
+        const text = view.copyText(self.allocator) catch |err| {
+            log.warn("failed to read composer text: {}", .{err});
+            return null;
+        };
+        defer self.allocator.free(text);
+        return if (std.mem.eql(u8, text, recall.entries[recall.at])) recall else null;
+    }
+
+    fn endRecall(self: *ComposerComponent) void {
+        const recall = self.recall orelse return;
+        prompt_history.free(self.allocator, recall.entries);
+        self.recall = null;
     }
 
     /// Hand the bound pane's current text to the runtime to persist (see
@@ -1053,6 +1147,7 @@ pub const ComposerComponent = struct {
     }
 
     fn bindSession(self: *ComposerComponent, view: *ComposerView, host: *const types.UiHost) void {
+        self.endRecall();
         self.session = host.focused_session;
         const key = host.sessions[host.focused_session].persist_index;
         self.draft_key = key;
@@ -1306,6 +1401,7 @@ pub const ComposerComponent = struct {
         var it = self.drafts.valueIterator();
         while (it.next()) |text| self.allocator.free(text.*);
         self.drafts.deinit(self.allocator);
+        self.endRecall();
         self.allocator.destroy(self);
     }
 };
