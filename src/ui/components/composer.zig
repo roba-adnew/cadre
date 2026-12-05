@@ -6,12 +6,10 @@
 // AppKit text view (composer_view.zig) where the user writes and edits freely;
 // Enter hands the whole text to the terminal as one bracketed paste followed by
 // Return (UiAction.ComposerSubmit). Keys Claude itself needs (Esc, Ctrl chords,
-// Tab/Shift+Tab, PgUp/PgDn, and Left/Right/Enter while the box is empty) still
-// go to the terminal. Up and Down are a shell's history in the box, read from
-// Claude's own (app/prompt_history.zig): Up from an empty box brings back the
-// last prompt, Up again an older one, Down a newer one and then the empty box.
-// Down from the empty box steps aside for Claude's own input (its "/" menu),
-// and Down from Claude's input, empty, brings the box back.
+// Tab/Shift+Tab, PgUp/PgDn, and arrows/Enter while the box is empty) still go
+// to the terminal, except Up, which brings back the last prompt from Claude's
+// own history (app/prompt_history.zig); Up again an older one, Down a newer
+// one and then the empty box, like a shell's.
 //
 // The box sits on Claude's own input box (`SessionUiInfo.prompt_box`), in full
 // view and on the focused grid tile, in the terminal's font and colours, so the
@@ -557,14 +555,6 @@ pub const ComposerComponent = struct {
                 return true;
             }
         }
-        // Down from Claude's own empty input brings the box back, the way Down
-        // from the empty box sent it away.
-        if (event.type == c.SDL_EVENT_KEY_DOWN and event.key.key == c.SDLK_DOWN and plainKey(event.key.mod) and self.canComeBack()) {
-            log.info("composer back with the down arrow (session {d})", .{self.session});
-            self.user_hidden = false;
-            self.first_frame.markTransition();
-            return true;
-        }
         if (!self.visible) return false;
         const view = &(self.view orelse return false);
         switch (event.type) {
@@ -711,16 +701,8 @@ pub const ComposerComponent = struct {
             view.setText(self.allocator, recall.entries[recall.at]);
             return true;
         }
-        if (view.textLength() > 0) return false;
-        if (!up) {
-            log.info("composer stepped aside with the down arrow (session {d})", .{self.session});
-            if (self.inline_mode) {
-                self.user_hidden = true;
-                self.forced_on = false;
-            } else self.focusTerminal(view);
-            self.first_frame.markTransition();
-            return true;
-        }
+        // Down from the empty box is Claude's: its list of background agents.
+        if (!up or view.textLength() > 0) return false;
         self.endRecall();
         const info = host.sessions[host.focused_session];
         const entries = prompt_history.load(self.allocator, info.claude_session, info.cwd_path) catch |err| {
@@ -738,14 +720,6 @@ pub const ComposerComponent = struct {
 
     fn plainKey(mod: c.SDL_Keymod) bool {
         return mod & (c.SDL_KMOD_GUI | c.SDL_KMOD_CTRL | c.SDL_KMOD_ALT | c.SDL_KMOD_SHIFT) == 0;
-    }
-
-    /// Turned off on an input box that is up, with nothing typed in Claude's
-    /// own input and Claude's keyboard on it (not on its agent list).
-    fn canComeBack(self: *const ComposerComponent) bool {
-        if (!self.user_hidden or self.toggle_rect == null) return false;
-        const spot = self.spot orelse return false;
-        return !spot.typed and !spot.away;
     }
 
     /// The prompt walk under way, while the box still shows its prompt unedited.
