@@ -400,7 +400,7 @@ submit: Window.submitQuickEntry                cancel: Window.cancelQuickEntry
     | hotkey.bringForward (unhide, activate)
     | text kept in Window.quick until ready,
     |   then, to a terminal started for it only,
-    |   "/brobro " typed (a long paste folds into
+    |   "/brobro random " typed (a long paste folds into
     |   "[Pasted text #N]", which hides a command),
     |   terminal_actions.pasteText + Return (the
     |   composer's Enter). A reused terminal that

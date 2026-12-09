@@ -1207,9 +1207,10 @@ const quick_entry_command = "claude";
 /// its title, so the name on the terminal too), started when none is running.
 const quick_entry_agent_name = "brobro-random";
 /// Typed into a new quick entry agent's input before the first text is
-/// pasted: it is the brobro skill (kimoyo's `.claude/skills/brobro`), and
-/// stays loaded for the texts after.
-const quick_entry_skill = "/brobro ";
+/// pasted: it is the brobro skill (kimoyo's `.claude/skills/brobro`) in its
+/// "random" mode (a quick question: no full session, only what its notes hold
+/// on the topic), and stays loaded for the texts after.
+const quick_entry_skill = "/brobro random ";
 
 /// Whether the agent in `session`'s terminal goes by `name`. Case aside, as
 /// the hidden-terminals switcher sorts names.
