@@ -3,9 +3,11 @@
 //
 // It is a non-activating NSPanel: it takes the keyboard without making Cadre
 // the active app, so the app underneath stays as it was and has the keyboard
-// again once the panel is gone. In it, an NSTextView to write in (real Mac
-// editing, dictation, paste, IME) and, under it, a pop-up button to pick the
-// agent the text goes to: one already running, or a new one, whose name can be
+// again once the panel is gone. It is drawn in the system's own material
+// (Liquid Glass from macOS 26, the HUD material before) in the theme's light
+// or dark. In it, an NSTextView to write in (real Mac editing, dictation,
+// paste, IME) and, under it, a button that opens a menu of the agents the
+// text can go to: one already running, or a new one, whose name can be
 // written in the field beside it. Tab opens that menu from the text.
 //
 // It is not an SDL window. SDL never draws into it, and what is typed in it
@@ -27,13 +29,11 @@ pub const supported = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 
 pub const Rgb = struct { r: u8, g: u8, b: u8 };
 
-/// The panel in the app's theme.
+/// What the panel takes from the app's theme: light or dark (by its
+/// background), and the caret. The rest is the system's.
 pub const Colors = struct {
     background: Rgb,
-    text: Rgb,
     caret: Rgb,
-    border: Rgb,
-    caption: Rgb,
 };
 
 /// A running agent an entry can go to.
@@ -82,28 +82,32 @@ const width_pt: f64 = 680;
 /// Kept free left and right of the panel on a screen narrower than it.
 const side_margin_pt: f64 = 24;
 const pad_pt: f64 = 12;
-const caption_h_pt: f64 = 30;
+const caption_h_pt: f64 = 38;
 /// The field grows with the text between these, then scrolls.
 const min_field_pt: f64 = 40;
 const max_field_pt: f64 = 240;
 /// How far up the screen's usable height the panel's bottom edge sits.
 /// By-eye knob for "close to the bottom".
 const bottom_fraction: f64 = 0.10;
-const radius_pt: f64 = 12;
+const radius_pt: f64 = 20;
 const font_pt: f64 = 15;
-const caption_font_pt: f64 = 12;
-/// The small control size's font, for the picker and the name field.
-const control_font_pt: f64 = 11;
+const caption_font_pt: f64 = 11;
+/// For the agent button and the name field.
+const control_font_pt: f64 = 12;
+const chevron_pt: f64 = 9;
 const picker_max_pt: f64 = 260;
-const name_w_pt: f64 = 180;
-const row_gap_pt: f64 = 8;
+const name_w_pt: f64 = 200;
+const row_gap_pt: f64 = 10;
 const inset_w_pt: f64 = 8;
+/// NSTextContainer's own padding left and right of each line: the row under
+/// the text lines up with the text by it.
+const line_pad_pt: f64 = 5;
 const inset_h_pt: f64 = 10;
 /// After Esc closes the panel, its key-up is swallowed for this long (see
 /// `swallowsKey`); a later Esc is somebody else's.
 const escape_up_ms: i64 = 2000;
 
-const hint_text = "tab to pick an agent  \u{00B7}  return to send  \u{00B7}  esc to cancel";
+const hint_text = "\u{21E5}  Agent      \u{21A9}  Send";
 
 /// Where the panel goes on a screen whose usable area (without the menu bar
 /// and the Dock) is `visible`: centred, its bottom edge a fixed share of the
@@ -292,11 +296,16 @@ const AppKit = struct {
 
     var panel: Id = null;
     var text: Id = null;
-    /// The agent menu: an NSPopUpButton.
-    var picker: Id = null;
+    /// Shows the agent picked; a click (or Tab) opens `agent_menu`.
+    var agent_button: Id = null;
+    var agent_menu: Id = null;
+    /// The tag of the agent menu's item picked.
+    var picked_tag: isize = new_tag;
     /// A new agent's name; shown while "New agent" is the one picked.
     var name_field: Id = null;
     var hint: Id = null;
+    /// The text view takes a placeholder (an undocumented AppKit property).
+    var has_placeholder = false;
     var wake: ?hotkey.Wake = null;
     var open = false;
     /// The agent menu is up: its Esc closes the menu, not the panel.
@@ -305,8 +314,7 @@ const AppKit = struct {
     /// When Esc closed the panel, until its key-up has been seen.
     var escape_closed_ms: ?i64 = null;
 
-    /// The menu item for a new agent. Also what `selectedTag` answers with
-    /// nothing selected, which then reads as a new agent too.
+    /// The menu item for a new agent.
     const new_tag: isize = -1;
     var global_block: objc.Block = undefined;
     var local_block: objc.Block = undefined;
@@ -359,15 +367,13 @@ const AppKit = struct {
         escape_closed_ms = null;
         applyColors(colors);
         send(void, text, "setString:", .{objc.string("")});
-        fillPicker(choices);
+        fillMenu(choices);
         send(void, name_field, "setStringValue:", .{nsString(choices.new_name)});
-        // By what the menu ended up on: an agent it doesn't list reads as new.
-        send(void, name_field, "setHidden:", .{send(isize, picker, "selectedTag", .{}) != new_tag});
 
         const frame = panelFrame(pointerScreen(), 0);
         send(void, panel, "setFrame:display:", .{ frame.x, frame.y, frame.w, frame.h, false });
         fitHeight();
-        layoutRow();
+        setPicked(if (choices.picked) |id| agentTag(id) else new_tag);
         // Regardless: Cadre is usually not the active app here, and stays so.
         send(void, panel, "orderFrontRegardless", .{});
         send(void, panel, "makeKeyWindow", .{});
@@ -406,7 +412,7 @@ const AppKit = struct {
             log.warn("failed to copy the quick entry text: {}", .{err});
             return .cancel;
         };
-        const tag = send(isize, picker, "selectedTag", .{});
+        const tag = picked_tag;
         if (tag > 0) return .{ .submit = .{ .text = copy, .target = .{ .agent = @intCast(tag - 1) } } };
         const name_utf8 = send(?[*:0]const u8, send(Id, name_field, "stringValue", .{}), "UTF8String", .{}) orelse "";
         const name = allocator.dupe(u8, std.mem.span(name_utf8)) catch |err| {
@@ -468,13 +474,7 @@ const AppKit = struct {
         send(void, p, "setHasShadow:", .{true});
         send(void, p, "setMovableByWindowBackground:", .{true});
 
-        // The card: the content view's layer, rounded.
-        const content = send(Id, p, "contentView", .{});
-        send(void, content, "setWantsLayer:", .{true});
-        const layer = send(Id, content, "layer", .{});
-        send(void, layer, "setCornerRadius:", .{radius_pt});
-        send(void, layer, "setMasksToBounds:", .{true});
-        send(void, layer, "setBorderWidth:", .{@as(f64, 1)});
+        const content = makeCard(p, h) orelse return false;
 
         // The field sits above the caption row (y runs upward) and takes up
         // any change in the panel's size.
@@ -509,28 +509,41 @@ const AppKit = struct {
         send(void, view, "setDrawsBackground:", .{false});
         send(void, view, "setTextContainerInset:", .{ inset_w_pt, inset_h_pt });
         if (send(Id, cls("NSFont"), "systemFontOfSize:", .{font_pt})) |font| send(void, view, "setFont:", .{font});
+        send(void, view, "setTextColor:", .{systemColor("labelColor")});
+        has_placeholder = send(bool, view, "respondsToSelector:", .{sel("setPlaceholderAttributedString:")});
         const delegate = send(Id, send(Id, delegate_cls, "alloc", .{}), "init", .{});
         send(void, view, "setDelegate:", .{delegate});
         send(void, scroll, "setDocumentView:", .{view});
         send(void, content, "addSubview:", .{scroll});
 
-        // The caption row: the agent menu, a new agent's name, the key hint.
-        const small_font = send(Id, cls("NSFont"), "systemFontOfSize:", .{control_font_pt});
-        const menu_button = send(Id, objc.alloc("NSPopUpButton"), "initWithFrame:pullsDown:", .{ @as(f64, 0), @as(f64, 0), picker_max_pt, @as(f64, 22), false }) orelse return false;
-        send(void, menu_button, "setControlSize:", .{@as(usize, 1)}); // NSControlSizeSmall
-        if (small_font) |font| send(void, menu_button, "setFont:", .{font});
-        send(void, menu_button, "setTarget:", .{delegate});
-        send(void, menu_button, "setAction:", .{@as(Id, @ptrCast(objc.runtime.sel_registerName("agentPicked:")))});
-        const menu = send(Id, menu_button, "menu", .{});
+        // The row under the text: the agent button, a new agent's name, and
+        // what the keys do.
+        const control_font = send(Id, cls("NSFont"), "systemFontOfSize:weight:", .{ control_font_pt, @as(f64, 0.23) }); // NSFontWeightMedium
+        const button = send(Id, objc.alloc("NSButton"), "initWithFrame:", .{ @as(f64, 0), @as(f64, 0), picker_max_pt, @as(f64, 22) }) orelse return false;
+        send(void, button, "setBordered:", .{false});
+        if (control_font) |font| send(void, button, "setFont:", .{font});
+        // Borderless, the tint colours the title and the chevron alike.
+        send(void, button, "setContentTintColor:", .{systemColor("secondaryLabelColor")});
+        const chevron_config = send(Id, cls("NSImageSymbolConfiguration"), "configurationWithPointSize:weight:", .{ chevron_pt, @as(f64, 0.3) }); // NSFontWeightSemibold
+        const chevron = send(Id, cls("NSImage"), "imageWithSystemSymbolName:accessibilityDescription:", .{ objc.string("chevron.down"), @as(Id, null) });
+        if (chevron != null) send(void, button, "setImage:", .{send(Id, chevron, "imageWithSymbolConfiguration:", .{chevron_config})});
+        send(void, button, "setImagePosition:", .{@as(usize, 8)}); // NSImageTrailing
+        send(void, button, "setImageHugsTitle:", .{true});
+        send(void, button, "setTarget:", .{delegate});
+        send(void, button, "setAction:", .{sel("openAgentMenu:")});
+        send(void, content, "addSubview:", .{button});
+
+        const menu = send(Id, objc.alloc("NSMenu"), "initWithTitle:", .{objc.string("")}) orelse return false;
         // Folder headings are items switched off; AppKit would switch them on.
         send(void, menu, "setAutoenablesItems:", .{false});
         send(void, menu, "setDelegate:", .{delegate});
-        send(void, content, "addSubview:", .{menu_button});
 
-        const field = send(Id, objc.alloc("NSTextField"), "initWithFrame:", .{ @as(f64, 0), @as(f64, 0), name_w_pt, @as(f64, 19) }) orelse return false;
-        send(void, field, "setControlSize:", .{@as(usize, 1)});
-        if (small_font) |font| send(void, field, "setFont:", .{font});
-        send(void, field, "setBezelStyle:", .{@as(usize, 1)}); // NSTextFieldRoundedBezel
+        const field = send(Id, objc.alloc("NSTextField"), "initWithFrame:", .{ @as(f64, 0), @as(f64, 0), name_w_pt, @as(f64, 20) }) orelse return false;
+        if (control_font) |font| send(void, field, "setFont:", .{font});
+        send(void, field, "setBezeled:", .{false});
+        send(void, field, "setDrawsBackground:", .{false});
+        send(void, field, "setTextColor:", .{systemColor("labelColor")});
+        send(void, field, "setPlaceholderString:", .{objc.string("name")});
         const cell = send(Id, field, "cell", .{});
         send(void, cell, "setUsesSingleLineMode:", .{true});
         send(void, cell, "setScrollable:", .{true});
@@ -538,14 +551,52 @@ const AppKit = struct {
         send(void, field, "setHidden:", .{true});
         send(void, content, "addSubview:", .{field});
 
-        picker = menu_button;
+        agent_button = button;
+        agent_menu = menu;
         name_field = field;
         hint = makeLabel(content);
+        send(void, hint, "setTextColor:", .{systemColor("tertiaryLabelColor")});
         send(void, hint, "setStringValue:", .{objc.string(hint_text)});
         send(void, hint, "sizeToFit", .{});
         text = view;
         panel = p;
         return true;
+    }
+
+    /// The panel's background, the view the controls go in. Liquid Glass
+    /// where the system has it (macOS 26), the HUD material before that:
+    /// either one takes what is behind the panel and follows its appearance.
+    fn makeCard(p: Id, h: f64) Id {
+        const content = send(Id, objc.alloc("NSView"), "initWithFrame:", .{ @as(f64, 0), @as(f64, 0), width_pt, h }) orelse return null;
+        send(void, content, "setAutoresizingMask:", .{@as(usize, 2 | 16)}); // width, height
+        if (cls("NSGlassEffectView")) |glass_cls| {
+            if (send(Id, send(Id, glass_cls, "alloc", .{}), "init", .{})) |glass| {
+                send(void, glass, "setCornerRadius:", .{radius_pt});
+                send(void, glass, "setContentView:", .{content});
+                send(void, p, "setContentView:", .{glass});
+                return content;
+            }
+        }
+        const effect = send(Id, objc.alloc("NSVisualEffectView"), "initWithFrame:", .{ @as(f64, 0), @as(f64, 0), width_pt, h }) orelse return null;
+        send(void, effect, "setMaterial:", .{@as(isize, 13)}); // NSVisualEffectMaterialHUDWindow
+        send(void, effect, "setBlendingMode:", .{@as(isize, 0)}); // behind the window
+        // Active, though Cadre is usually not the active app while it shows.
+        send(void, effect, "setState:", .{@as(isize, 1)});
+        send(void, effect, "setWantsLayer:", .{true});
+        const layer = send(Id, effect, "layer", .{});
+        send(void, layer, "setCornerRadius:", .{radius_pt});
+        send(void, layer, "setMasksToBounds:", .{true});
+        send(void, effect, "addSubview:", .{content});
+        send(void, p, "setContentView:", .{effect});
+        return content;
+    }
+
+    fn systemColor(comptime name: [*:0]const u8) Id {
+        return send(Id, cls("NSColor"), name, .{});
+    }
+
+    fn sel(name: [*:0]const u8) Id {
+        return @ptrCast(objc.runtime.sel_registerName(name));
     }
 
     /// A line of caption text: a text field with everything turned off.
@@ -561,14 +612,10 @@ const AppKit = struct {
     }
 
     fn applyColors(colors: Colors) void {
-        const layer = send(Id, send(Id, panel, "contentView", .{}), "layer", .{});
-        send(void, layer, "setBackgroundColor:", .{send(Id, color(colors.background), "CGColor", .{})});
-        send(void, layer, "setBorderColor:", .{send(Id, color(colors.border), "CGColor", .{})});
-        send(void, text, "setTextColor:", .{color(colors.text)});
         send(void, text, "setInsertionPointColor:", .{color(colors.caret)});
-        send(void, hint, "setTextColor:", .{color(colors.caption)});
-        // Scroller and selection in the theme's light or dark, whatever the
-        // system is set to (as platform/macos_titlebar.zig does for windows).
+        // The material, the system colours, the scroller and the selection in
+        // the theme's light or dark, whatever the system is set to (as
+        // platform/macos_titlebar.zig does for windows).
         const bg = colors.background;
         const light = @as(u32, bg.r) + @as(u32, bg.g) + @as(u32, bg.b) > 382;
         const name = objc.string(if (light) "NSAppearanceNameAqua" else "NSAppearanceNameDarkAqua");
@@ -616,17 +663,17 @@ const AppKit = struct {
         send(void, panel, "setFrame:display:", .{ frame.x, frame.y, frame.w, h, true });
     }
 
-    /// The caption row: the agent menu on the left, a new agent's name beside
-    /// it while that is what is picked, and what the keys do on the right
-    /// (left out when it doesn't fit).
+    /// The row under the text: the agent button on the left, a new agent's
+    /// name beside it while that is what is picked, and what the keys do on
+    /// the right (left out when it doesn't fit).
     fn layoutRow() void {
         const width = send(NSRect, panel, "frame", .{}).w;
-        const left = pad_pt + inset_w_pt;
-        send(void, picker, "sizeToFit", .{});
-        const fitted = send(NSRect, picker, "frame", .{});
-        const picker_w = @min(fitted.w, picker_max_pt);
-        send(void, picker, "setFrame:", .{ left, (caption_h_pt - fitted.h) / 2, picker_w, fitted.h });
-        var x = left + picker_w + row_gap_pt;
+        const left = pad_pt + inset_w_pt + line_pad_pt;
+        send(void, agent_button, "sizeToFit", .{});
+        const fitted = send(NSRect, agent_button, "frame", .{});
+        const button_w = @min(fitted.w, picker_max_pt);
+        send(void, agent_button, "setFrame:", .{ left, (caption_h_pt - fitted.h) / 2, button_w, fitted.h });
+        var x = left + button_w + row_gap_pt;
         if (!send(bool, name_field, "isHidden", .{})) {
             const name_h = send(NSRect, name_field, "frame", .{}).h;
             send(void, name_field, "setFrame:", .{ x, (caption_h_pt - name_h) / 2, name_w_pt, name_h });
@@ -639,29 +686,61 @@ const AppKit = struct {
     }
 
     /// The agent menu: a new agent first, then the running ones under their
-    /// folders' names. Items go into the menu itself: the button's own
-    /// `addItemWithTitle:` drops an earlier item of the same title, and
-    /// several agents share a name.
-    fn fillPicker(choices: Choices) void {
-        const menu = send(Id, picker, "menu", .{});
-        send(void, menu, "removeAllItems", .{});
+    /// folders' names.
+    fn fillMenu(choices: Choices) void {
+        send(void, agent_menu, "removeAllItems", .{});
         var buf: [96]u8 = undefined;
         const new_title: []const u8 = std.fmt.bufPrint(&buf, "New agent in {s}\u{2026}", .{choices.place}) catch |err| blk: {
             log.warn("quick entry menu left out the folder: {}", .{err});
             break :blk "New agent\u{2026}";
         };
-        addItem(menu, new_title, new_tag, true, 0);
-        send(void, menu, "addItem:", .{send(Id, cls("NSMenuItem"), "separatorItem", .{})});
+        addItem(new_title, new_tag, true, 0);
+        send(void, agent_menu, "addItem:", .{send(Id, cls("NSMenuItem"), "separatorItem", .{})});
         var folder: ?[]const u8 = null;
         for (choices.agents) |agent| {
             if (folder == null or !eql(folder.?, agent.folder)) {
-                addItem(menu, agent.folder, 0, false, 0);
+                addItem(agent.folder, 0, false, 0);
                 folder = agent.folder;
             }
-            addItem(menu, agent.name, agentTag(agent.id), true, 1);
+            addItem(agent.name, agentTag(agent.id), true, 1);
         }
-        const tag = if (choices.picked) |id| agentTag(id) else new_tag;
-        if (!send(bool, picker, "selectItemWithTag:", .{tag})) _ = send(bool, picker, "selectItemWithTag:", .{new_tag});
+    }
+
+    /// Make the item tagged `tag` the one picked (a new agent when the menu
+    /// has no such item): its checkmark, the button's title, the text's
+    /// placeholder, and the name field, shown for a new agent only.
+    fn setPicked(tag: isize) void {
+        const item = send(Id, agent_menu, "itemWithTag:", .{tag}) orelse send(Id, agent_menu, "itemWithTag:", .{new_tag});
+        picked_tag = if (item != null) send(isize, item, "tag", .{}) else new_tag;
+        const count = send(isize, agent_menu, "numberOfItems", .{});
+        var i: isize = 0;
+        while (i < count) : (i += 1) {
+            const each = send(Id, agent_menu, "itemAtIndex:", .{i});
+            send(void, each, "setState:", .{@as(isize, if (each == item) 1 else 0)});
+        }
+        const new = picked_tag == new_tag;
+        const title = if (new) objc.string("New agent") else send(Id, item, "title", .{});
+        send(void, agent_button, "setTitle:", .{title});
+        if (has_placeholder) {
+            const message = if (new) objc.string("Message a new agent") else send(Id, objc.string("Message "), "stringByAppendingString:", .{title});
+            const font = send(Id, cls("NSFont"), "systemFontOfSize:", .{font_pt});
+            const keys = [_]Id{ objc.string("NSFont"), objc.string("NSColor") };
+            const values = [_]Id{ font, systemColor("placeholderTextColor") };
+            const attrs = send(Id, cls("NSDictionary"), "dictionaryWithObjects:forKeys:count:", .{ @as([*]const Id, &values), @as([*]const Id, &keys), @as(usize, 2) });
+            const placeholder = send(Id, send(Id, cls("NSAttributedString"), "alloc", .{}), "initWithString:attributes:", .{ message, attrs });
+            send(void, text, "setPlaceholderAttributedString:", .{placeholder});
+            send(void, placeholder, "release", .{});
+            send(void, text, "setNeedsDisplay:", .{true});
+        }
+        send(void, name_field, "setHidden:", .{!new});
+        layoutRow();
+    }
+
+    /// The menu over the button, the item picked where the button's title is.
+    fn openAgentMenu() void {
+        const item = send(Id, agent_menu, "itemWithTag:", .{picked_tag});
+        const bounds = send(NSRect, agent_button, "bounds", .{});
+        _ = send(bool, agent_menu, "popUpMenuPositioningItem:atLocation:inView:", .{ item, bounds.x, bounds.y + bounds.h, agent_button });
     }
 
     /// Above the tags of the items that aren't agents (0, and `new_tag`).
@@ -669,12 +748,14 @@ const AppKit = struct {
         return @intCast(id + 1);
     }
 
-    fn addItem(menu: Id, title: []const u8, tag: isize, enabled: bool, indent: isize) void {
-        const item = send(Id, objc.alloc("NSMenuItem"), "initWithTitle:action:keyEquivalent:", .{ nsString(title), @as(Id, null), objc.string("") });
+    fn addItem(title: []const u8, tag: isize, enabled: bool, indent: isize) void {
+        const action: Id = if (enabled) sel("agentPicked:") else null;
+        const item = send(Id, objc.alloc("NSMenuItem"), "initWithTitle:action:keyEquivalent:", .{ nsString(title), action, objc.string("") });
+        send(void, item, "setTarget:", .{send(Id, agent_button, "target", .{})});
         send(void, item, "setTag:", .{tag});
         send(void, item, "setEnabled:", .{enabled});
         send(void, item, "setIndentationLevel:", .{indent});
-        send(void, menu, "addItem:", .{item});
+        send(void, agent_menu, "addItem:", .{item});
         send(void, item, "release", .{});
     }
 
@@ -747,6 +828,7 @@ const AppKit = struct {
         _ = objc.runtime.class_addMethod(new_cls, objc.runtime.sel_registerName("textView:doCommandBySelector:"), @ptrCast(&doCommandBySelector), "B@:@:");
         _ = objc.runtime.class_addMethod(new_cls, objc.runtime.sel_registerName("textDidChange:"), @ptrCast(&textDidChange), "v@:@");
         _ = objc.runtime.class_addMethod(new_cls, objc.runtime.sel_registerName("agentPicked:"), @ptrCast(&agentPicked), "v@:@");
+        _ = objc.runtime.class_addMethod(new_cls, objc.runtime.sel_registerName("openAgentMenu:"), @ptrCast(&agentButtonClicked), "v@:@");
         _ = objc.runtime.class_addMethod(new_cls, objc.runtime.sel_registerName("control:textView:doCommandBySelector:"), @ptrCast(&nameFieldCommand), "B@:@@:");
         _ = objc.runtime.class_addMethod(new_cls, objc.runtime.sel_registerName("menuWillOpen:"), @ptrCast(&menuWillOpen), "v@:@");
         _ = objc.runtime.class_addMethod(new_cls, objc.runtime.sel_registerName("menuDidClose:"), @ptrCast(&menuDidClose), "v@:@");
@@ -763,7 +845,7 @@ const AppKit = struct {
             .pass => return 0,
             .ignore => {},
             .newline => send(void, text_view, "insertNewlineIgnoringFieldEditor:", .{@as(Id, null)}),
-            .pick => send(void, picker, "performClick:", .{@as(Id, null)}),
+            .pick => openAgentMenu(),
             .submit => close(.submit),
             .cancel => close(.cancel),
         }
@@ -774,14 +856,15 @@ const AppKit = struct {
         fitHeight();
     }
 
+    fn agentButtonClicked(_: Id, _: Id, _: Id) callconv(.c) void {
+        openAgentMenu();
+    }
+
     /// An agent picked in the menu. A new one: its name, selected, to keep or
     /// write over, and Return goes on to the text. Else straight back there.
-    fn agentPicked(_: Id, _: Id, _: Id) callconv(.c) void {
-        const new = send(isize, picker, "selectedTag", .{}) == new_tag;
-        if (!new) _ = send(bool, panel, "makeFirstResponder:", .{text});
-        send(void, name_field, "setHidden:", .{!new});
-        layoutRow();
-        if (new) _ = send(bool, panel, "makeFirstResponder:", .{name_field});
+    fn agentPicked(_: Id, _: Id, item: Id) callconv(.c) void {
+        setPicked(send(isize, item, "tag", .{}));
+        _ = send(bool, panel, "makeFirstResponder:", .{if (picked_tag == new_tag) name_field else text});
     }
 
     fn nameFieldCommand(_: Id, _: Id, _: Id, _: Id, selector: Id) callconv(.c) u8 {

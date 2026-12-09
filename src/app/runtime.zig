@@ -1558,10 +1558,7 @@ const App = struct {
             .place = std.fs.path.basename(configured),
         }, .{
             .background = panelRgb(theme.surface(1)),
-            .text = panelRgb(theme.foreground),
             .caret = panelRgb(theme.accent),
-            .border = panelRgb(theme.chromeBorder()),
-            .caption = panelRgb(theme.chromeTextDim()),
         })) return;
         log.info("quick entry: {d} agents on offer, session {?d} picked", .{ agents.items.len, picked });
         if (picked) |id| {
