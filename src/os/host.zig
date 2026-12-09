@@ -17,6 +17,11 @@
 //! Hosts run from a versioned copy of the bundle (`prepareHostExe`), never from
 //! /Applications/Cadre.app: a reload replaces that bundle, and a host whose
 //! binary is deleted is poisoned the same way.
+//!
+//! One host per agent is not enough on its own: `npm i -g` replaces the one
+//! `claude.exe` every running agent was started from, poisoning all of them at
+//! once. So each host also keeps its program's file on disk while it lives
+//! (`Kept`), and an update deletes only its own name for the file.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -60,10 +65,86 @@ pub fn run(argv: [][*:0]u8) noreturn {
         _ = c.unsetenv(disclaimed_env);
     }
     installForwarders();
-    const pid = spawnChild(argv[2..]) orelse execOrDie(argv[2..]);
+    var kept = Kept.init(std.mem.span(argv[2]));
+    const pid = spawnChild(argv[2..]) orelse {
+        if (kept) |*k| k.release();
+        execOrDie(argv[2..]);
+    };
     @atomicStore(posix.pid_t, &child_pid, pid, .seq_cst);
     const result = posix.waitpid(pid, 0);
+    if (kept) |*k| k.release();
     exitLike(result.status);
+}
+
+/// Hosts keep their program's file here, under $HOME (see `keepFile`).
+const keep_subdir = "Library/Application Support/Cadre/keep";
+
+/// The hosted program's file, hard-linked as `keep/<host pid>` for as long as
+/// the host lives.
+const Kept = struct {
+    dir: std.fs.Dir,
+    name_buf: [16]u8 = undefined,
+    name_len: usize = 0,
+
+    fn init(program: []const u8) ?Kept {
+        const home = posix.getenv("HOME") orelse return null;
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ home, keep_subdir }) catch return null;
+        var self: Kept = .{ .dir = std.fs.cwd().makeOpenPath(path, .{}) catch return null };
+        self.name_len = (std.fmt.bufPrint(&self.name_buf, "{d}", .{std.c.getpid()}) catch "").len;
+        keepFile(self.dir, self.name_buf[0..self.name_len], program) catch {
+            // Expected for /bin/zsh (another volume). No log: stderr is the pane.
+            self.dir.close();
+            return null;
+        };
+        return self;
+    }
+
+    fn release(self: *Kept) void {
+        // No log on failure (stderr is the pane): `pruneKept` removes leftovers.
+        self.dir.deleteFile(self.name_buf[0..self.name_len]) catch return;
+    }
+};
+
+/// Hard-links `program`'s file (symlinks resolved) into `dir` as `name`, so an
+/// update that replaces the program (`npm i -g @anthropic-ai/claude-code`
+/// deletes the `claude.exe` every running agent was started from) removes only
+/// its own name while the file lives on. tccd can't identify a running process
+/// whose file is gone (`proc_pidpath_audittoken() failed ... No such process`),
+/// so the kernel denies ~/Documents to it and its responsible tree with no
+/// prompt, whatever the user granted. Fails for a program on another volume:
+/// `/bin/zsh` sits on the sealed system volume, which nothing rewrites under a
+/// running process.
+pub fn keepFile(dir: std.fs.Dir, name: []const u8, program: []const u8) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real = try std.fs.cwd().realpath(program, &buf);
+    // A link left by a host killed with SIGKILL whose pid came round again.
+    dir.deleteFile(name) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    // ponytail: the file is linked, then spawned by path; an update landing
+    // between the two leaves this agent unprotected (a window of microseconds).
+    try posix.linkat(posix.AT.FDCWD, real, dir.fd, name, 0);
+}
+
+/// Deletes links whose host is gone (a host killed with SIGKILL never released
+/// its link). A link whose pid was reused stays until that process exits too.
+pub fn pruneKept(dir: std.fs.Dir) void {
+    var it = dir.iterate();
+    while (it.next() catch null) |entry| {
+        const pid = std.fmt.parseInt(posix.pid_t, entry.name, 10) catch |err| {
+            log.debug("host: {s} in the keep dir is not a host's link ({})", .{ entry.name, err });
+            continue;
+        };
+        if (pid <= 0) continue;
+        posix.kill(pid, 0) catch |err| switch (err) {
+            error.ProcessNotFound => dir.deleteFile(entry.name) catch |del_err| {
+                log.warn("host: removing stale keep link {s} failed: {}", .{ entry.name, del_err });
+            },
+            else => {}, // EPERM: alive, someone else's process
+        };
+    }
 }
 
 fn reexecDisclaimed(argv: [][*:0]u8) void {
@@ -174,6 +255,7 @@ pub fn prepareHostExe(allocator: std.mem.Allocator) ?[:0]u8 {
     const home = posix.getenv("HOME") orelse return null;
     const base = std.fs.path.join(allocator, &.{ home, "Library", "Application Support", "Cadre", "host" }) catch return null;
     defer allocator.free(base);
+    pruneKeptUnder(allocator, home);
 
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const exe = std.fs.selfExePath(&exe_buf) catch |err| {
@@ -289,6 +371,17 @@ fn removeUnusedCopies(allocator: std.mem.Allocator, base: []const u8, keep: []co
     }
 }
 
+fn pruneKeptUnder(allocator: std.mem.Allocator, home: []const u8) void {
+    const path = std.fs.path.join(allocator, &.{ home, keep_subdir }) catch return;
+    defer allocator.free(path);
+    var dir = std.fs.cwd().openDir(path, .{ .iterate = true }) catch |err| {
+        log.debug("host: no keep dir to prune ({})", .{err});
+        return;
+    };
+    defer dir.close();
+    pruneKept(dir);
+}
+
 /// Newest existing copy's executable (dev builds have no bundle of their own).
 fn newestCopy(allocator: std.mem.Allocator, base: []const u8) ?[:0]u8 {
     var dir = std.fs.cwd().openDir(base, .{ .iterate = true }) catch return null;
@@ -363,6 +456,40 @@ test "copyInUse matches executables inside the copy only" {
     try std.testing.expect(copyInUse(ps, base ++ "/s1-t2"));
     try std.testing.expect(!copyInUse(ps, base ++ "/s1-t3"));
     try std.testing.expect(!copyInUse(ps, base ++ "/s1-t")); // prefix of another id
+}
+
+test "keepFile keeps a program's file after an update deletes it" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.makePath("pkg/bin");
+    try tmp.dir.writeFile(.{ .sub_path = "pkg/bin/claude.exe", .data = "v1" });
+    try tmp.dir.symLink("claude.exe", "pkg/bin/claude", .{});
+    try tmp.dir.makePath("keep");
+    var keep = try tmp.dir.openDir("keep", .{ .iterate = true });
+    defer keep.close();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var prog_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const program = try std.fmt.bufPrint(&prog_buf, "{s}/claude", .{try tmp.dir.realpath("pkg/bin", &dir_buf)});
+    try keepFile(keep, "42", program);
+    try keepFile(keep, "42", program); // a leftover link of the same name is replaced
+    try tmp.dir.deleteTree("pkg"); // npm swaps the package out
+
+    var out: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("v1", try keep.readFile("42", &out));
+    try std.testing.expectError(error.FileNotFound, keepFile(keep, "43", "no-such-program"));
+}
+
+test "pruneKept removes links of hosts that are gone" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var name_buf: [16]u8 = undefined;
+    const alive = try std.fmt.bufPrint(&name_buf, "{d}", .{std.c.getpid()});
+    for ([_][]const u8{ alive, "99999999", "notes" }) |name| try tmp.dir.writeFile(.{ .sub_path = name, .data = "" });
+    pruneKept(tmp.dir);
+    try tmp.dir.access(alive, .{});
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access("99999999", .{}));
+    try tmp.dir.access("notes", .{});
 }
 
 test "buildId changes with size or mtime" {
