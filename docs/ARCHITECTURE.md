@@ -359,26 +359,37 @@ platform/macos_hotkey.zig: DoubleTap.feed
     | key down since the first (CGEventSourceSecondsSinceLastEventType)
     | -> pending flag + SDL wake event
     v
-runtime main loop: hotkey.take() -> App.openQuickEntry -> Window.openQuickEntry
+runtime main loop: hotkey.take() -> App.openQuickEntry
     | (Cadre is NOT brought forward)
-    | App.quickEntryAgent: a terminal in any window whose agent is named
-    |   "brobro-random" (agentNamed) and still runs (agentInForeground)
+    | lists every terminal an agent has named (SessionState.title), in any
+    |   window, by folder then name (quick_panel.agentLessThan)
+    | defaultQuickAgent: the agent the last entry went to (App.quick_last),
+    |   else the one named "brobro-random", if it still runs (agentInForeground)
     |   -> that terminal's window; Window.quick = { its id, reused }
-    | quick_panel.show(): a non-activating NSPanel near the bottom of the
-    |   screen the pointer is on, the keyboard in its NSTextView, the app
-    |   underneath still the active one
-    | none running: in the window last used, last free slot:
-    |   resume_cmd = "claude --name brobro-random", hidden = true,
+    | freeAgentName: what a new agent would be called ("brobro-random", or
+    |   "-2", "-3", ... while a terminal's agent already goes by it)
+    | quick_panel.show(choices): a non-activating NSPanel near the bottom of
+    |   the screen the pointer is on, the keyboard in its NSTextView, the app
+    |   underneath still the active one; under the text an NSPopUpButton on
+    |   the agent picked (Tab opens it) and, for "New agent", a name field
+    | no agent to start on: Window.startQuickAgent in the window last used,
+    |   last free slot: resume_cmd = "claude --name <name>", hidden = true,
     |   ensureSpawnedFresh([quick_entry] directory), compactSessions
     |   (parked off-grid like a Cmd+J terminal: no tile moves, no PTY resizes)
     |   Window.quick = { session id }
     v
 Window.tickQuickEntry (each frame while Window.quick is set)
     | prompt_box.onScreen(that terminal) held for quick_entry_settle_ms
-    |   -> quick_panel.setReady (the caption in the panel)
     v
 Return / Esc in the panel (the text view's delegate: orderOut, pending event,
     | SDL wake event) -> main loop: quick_panel.take() -> App.handleQuickPanel
+    | submit carries the text and a Target: a running agent's terminal, or a
+    |   new agent's name as written
+    | App.quickEntryFor: the entry the panel came up for, if that is still the
+    |   pick. Otherwise that one is cancelled (a Claude started ahead is
+    |   closed) and Window.quick is set in the picked agent's window (reused),
+    |   or startQuickAgent runs under the name written (quick_panel.agentName
+    |   keeps what is safe in a shell command; freeAgentName numbers a taken one)
     v
 submit: Window.submitQuickEntry                cancel: Window.cancelQuickEntry
     | Chrome in front and Cadre Dispatch           |
@@ -656,7 +667,7 @@ Rotate: rename active file to cadre-<UTC timestamp>.log and continue in new acti
 | `platform/sdl.zig` | SDL3 process init (`PlatformCore`: hints, SDL/TTF init, wake event) and per-window SDL window + Metal renderer + HiDPI sizes (`PlatformWindow`) | `initCore()`, `initWindow()`, `deinitWindow()`, `deinitCore()`, wake event helpers | `c` |
 | `platform/objc.zig` | Objective-C runtime interop shared by the AppKit glue in `platform/`: class lookup, autoreleased strings, a typed `objc_msgSend`, autorelease pools for calls made from the frame loop | `send()`, `cls()`, `alloc()`, `string()`, `Pool`, `runtime` | objc runtime |
 | `platform/macos_hotkey.zig` | The quick entry shortcut: global and local NSEvent `flagsChanged` monitors (their handler blocks built by hand as static global blocks) feeding `DoubleTap`, which fires on two quick presses of Option alone; and bringing Cadre in front of whatever app the user is in. arm64 macOS only; elsewhere every call is a no-op | `install()`, `take()`, `DoubleTap`, `bringForward()`, `Wake` | `platform/objc`, `c`, AppKit, CoreGraphics |
-| `platform/macos_quick_panel.zig` | Quick entry's box: one floating, non-activating NSPanel (a subclass built at runtime so that a borderless panel may have the keyboard, and so that Cmd keys mean an edit or nothing), placed by `panelFrame` near the bottom of the pointer's screen and growing upward with its text; in it an NSTextView and a caption row. The text view's delegate maps editing commands with `command` (Return sends, a modified Return breaks the line, Esc cancels) and reports through a pending event the frame loop polls. `swallowsKey` tells the runtime which SDL keyboard events are the panel's. arm64 macOS only; elsewhere `show` returns false | `install()`, `show()`, `hide()`, `isOpen()`, `focus()`, `setReady()`, `take()`, `swallowsKey()`, `panelFrame()`, `command()`, `keyEquivalent()` | `platform/objc`, `platform/macos_hotkey` (`Wake`), AppKit |
+| `platform/macos_quick_panel.zig` | Quick entry's box: one floating, non-activating NSPanel (a subclass built at runtime so that a borderless panel may have the keyboard, and so that Cmd keys mean an edit or nothing), placed by `panelFrame` near the bottom of the pointer's screen and growing upward with its text; in it an NSTextView and, under it, a row with the agent menu (an NSPopUpButton filled from `Choices`: "New agent", then the running agents under their folders' names, added to the NSMenu itself since several share a name), a name field shown while "New agent" is picked, and a key hint. The text view's delegate maps editing commands with `command` (Return sends, a modified Return breaks the line, Tab opens the menu, Esc cancels; `nameCommand` for the name field) and reports through a pending event the frame loop polls, carrying the text and the `Target` picked. `agentLessThan` is the list's order and `agentName` what a written name is cut down to. `swallowsKey` tells the runtime which SDL keyboard events are the panel's. arm64 macOS only; elsewhere `show` returns false | `install()`, `show()`, `hide()`, `isOpen()`, `focus()`, `take()`, `swallowsKey()`, `panelFrame()`, `command()`, `nameCommand()`, `keyEquivalent()`, `agentLessThan()`, `agentName()`, `Choices`, `Target` | `platform/objc`, `platform/macos_hotkey` (`Wake`), AppKit |
 | `platform/macos_titlebar.zig` | Tint the native macOS title bar to the theme background and place the app name at its right via NSWindow (objc_msgSend) | `style()` | `c`, AppKit |
 | `input/mapper.zig` | SDL keycodes to VT escape sequences, shortcut detection | `encodeKey()`, modifier helpers | `c` |
 | `c.zig` | C FFI re-exports (SDL3, SDL3_ttf constants) | `SDLK_*`, `SDL_*`, `TTF_*` re-exports | SDL3 system libs (via `@cImport`) |

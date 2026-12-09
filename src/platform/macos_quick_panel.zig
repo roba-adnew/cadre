@@ -4,8 +4,9 @@
 // It is a non-activating NSPanel: it takes the keyboard without making Cadre
 // the active app, so the app underneath stays as it was and has the keyboard
 // again once the panel is gone. In it, an NSTextView to write in (real Mac
-// editing, dictation, paste, IME) and a caption saying where Claude is
-// starting and whether it is up.
+// editing, dictation, paste, IME) and, under it, a pop-up button to pick the
+// agent the text goes to: one already running, or a new one, whose name can be
+// written in the field beside it. Tab opens that menu from the text.
 //
 // It is not an SDL window. SDL never draws into it, and what is typed in it
 // reaches no Cadre window: while a window SDL doesn't know has the keyboard,
@@ -35,12 +36,43 @@ pub const Colors = struct {
     caption: Rgb,
 };
 
+/// A running agent an entry can go to.
+pub const Agent = struct {
+    /// Its terminal (`SessionState.id`).
+    id: usize,
+    name: []const u8,
+    /// Its folder's name: agents are listed under their folder.
+    folder: []const u8,
+};
+
+/// What the panel offers: the agents running, and a new one.
+pub const Choices = struct {
+    /// Each folder's together (`agentLessThan`).
+    agents: []const Agent,
+    /// The one picked to begin with (`Agent.id`); null for a new agent.
+    picked: ?usize,
+    /// What a new agent is called unless another name is written.
+    new_name: []const u8,
+    /// The folder a new agent starts in.
+    place: []const u8,
+};
+
+pub const Target = union(enum) {
+    /// The terminal (`Agent.id`) of an agent already running.
+    agent: usize,
+    /// A new agent, by the name as written. Allocated; the caller frees it.
+    new: []u8,
+};
+
 pub const Event = union(enum) {
-    /// Return: the text as written. Allocated; the caller frees it.
-    submit: []u8,
+    /// Return: the text as written, and where it goes. The caller frees both.
+    submit: struct { text: []u8, target: Target },
     /// Esc.
     cancel,
 };
+
+/// The longest name a new agent gets (Cadre Dispatch's limit too).
+pub const agent_name_max = 60;
 
 /// A rectangle in AppKit's screen points: the origin is the bottom-left
 /// corner and y runs upward.
@@ -60,13 +92,18 @@ const bottom_fraction: f64 = 0.10;
 const radius_pt: f64 = 12;
 const font_pt: f64 = 15;
 const caption_font_pt: f64 = 12;
+/// The small control size's font, for the picker and the name field.
+const control_font_pt: f64 = 11;
+const picker_max_pt: f64 = 260;
+const name_w_pt: f64 = 180;
+const row_gap_pt: f64 = 8;
 const inset_w_pt: f64 = 8;
 const inset_h_pt: f64 = 10;
 /// After Esc closes the panel, its key-up is swallowed for this long (see
 /// `swallowsKey`); a later Esc is somebody else's.
 const escape_up_ms: i64 = 2000;
 
-const hint_text = "return to send  \u{00B7}  esc to cancel";
+const hint_text = "tab to pick an agent  \u{00B7}  return to send  \u{00B7}  esc to cancel";
 
 /// Where the panel goes on a screen whose usable area (without the menu bar
 /// and the Dock) is `visible`: centred, its bottom edge a fixed share of the
@@ -91,6 +128,8 @@ pub const Command = enum {
     cancel,
     /// A line break in the text.
     newline,
+    /// Open the agent menu.
+    pick,
     /// Taken, and nothing done.
     ignore,
     /// The text view's own business.
@@ -107,7 +146,53 @@ pub fn command(name: []const u8, shift: bool, option: bool, has_text: bool) Comm
     // Shift+Return arrives as insertLineBreak: (U+2028); a prompt wants "\n".
     if (eql(name, "insertLineBreak:") or eql(name, "insertParagraphSeparator:")) return .newline;
     if (eql(name, "cancelOperation:")) return .cancel;
+    if (eql(name, "insertTab:") or eql(name, "insertBacktab:")) return .pick;
     return .pass;
+}
+
+pub const NameCommand = enum {
+    cancel,
+    /// The name is settled: on to the text.
+    done,
+    pass,
+};
+
+/// What an editing command does in the new agent's name field.
+pub fn nameCommand(name: []const u8) NameCommand {
+    if (eql(name, "cancelOperation:")) return .cancel;
+    if (eql(name, "insertNewline:") or eql(name, "insertTab:") or eql(name, "insertBacktab:")) return .done;
+    return .pass;
+}
+
+/// The order agents are listed in: folder, then name, case aside (the exact
+/// bytes on a tie), as the hidden-terminals switcher and Cadre Dispatch do.
+pub fn agentLessThan(_: void, a: Agent, b: Agent) bool {
+    const by_folder = orderText(a.folder, b.folder);
+    if (by_folder != .eq) return by_folder == .lt;
+    const by_name = orderText(a.name, b.name);
+    if (by_name != .eq) return by_name == .lt;
+    return a.id < b.id;
+}
+
+fn orderText(a: []const u8, b: []const u8) std.math.Order {
+    const folded = std.ascii.orderIgnoreCase(a, b);
+    return if (folded != .eq) folded else std.mem.order(u8, a, b);
+}
+
+/// The name a new agent gets for one as `written`: it ends up in a shell
+/// command and in Dispatch's lists, so letters, digits, '.', '_' and '-' stay,
+/// anything else becomes a '-', it starts with a letter or digit, and it is
+/// `agent_name_max` long at most. Empty when nothing usable was written.
+pub fn agentName(buf: *[agent_name_max]u8, written_name: []const u8) []const u8 {
+    var len: usize = 0;
+    for (std.mem.trim(u8, written_name, " \t\r\n")) |ch| {
+        if (len == buf.len) break;
+        const keep = std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '_' or ch == '-';
+        if (len == 0 and !std.ascii.isAlphanumeric(ch)) continue;
+        buf[len] = if (keep) ch else '-';
+        len += 1;
+    }
+    return std.mem.trimRight(u8, buf[0..len], "-");
 }
 
 pub const Edit = enum { select_all, copy, cut, paste, undo, redo };
@@ -138,10 +223,10 @@ pub fn install(wake: hotkey.Wake) void {
     Impl.install(wake);
 }
 
-/// Show the panel, empty, with the keyboard in it, for a Claude starting in
-/// `place`. False when there is no panel to show.
-pub fn show(place: []const u8, colors: Colors) bool {
-    return Impl.show(place, colors);
+/// Show the panel, empty, with the keyboard in it, offering `choices`. False
+/// when there is no panel to show.
+pub fn show(choices: Choices, colors: Colors) bool {
+    return Impl.show(choices, colors);
 }
 
 /// Take the panel away without a word to the runtime.
@@ -156,11 +241,6 @@ pub fn isOpen() bool {
 /// Give an open panel the keyboard again (the shortcut, pressed once more).
 pub fn focus() void {
     Impl.focus();
-}
-
-/// Claude's input box is up in the terminal started for this entry.
-pub fn setReady(ready: bool) void {
-    Impl.setReady(ready);
 }
 
 /// What the user did in the panel since the last call, if anything. The
@@ -179,7 +259,7 @@ pub fn swallowsKey(escape_up: bool) bool {
 
 const None = struct {
     fn install(_: hotkey.Wake) void {}
-    fn show(_: []const u8, _: Colors) bool {
+    fn show(_: Choices, _: Colors) bool {
         return false;
     }
     fn hide() void {}
@@ -187,7 +267,6 @@ const None = struct {
         return false;
     }
     fn focus() void {}
-    fn setReady(_: bool) void {}
     fn take(_: std.mem.Allocator) ?Event {
         return null;
     }
@@ -213,16 +292,22 @@ const AppKit = struct {
 
     var panel: Id = null;
     var text: Id = null;
-    var status: Id = null;
+    /// The agent menu: an NSPopUpButton.
+    var picker: Id = null;
+    /// A new agent's name; shown while "New agent" is the one picked.
+    var name_field: Id = null;
     var hint: Id = null;
     var wake: ?hotkey.Wake = null;
     var open = false;
-    var ready = false;
+    /// The agent menu is up: its Esc closes the menu, not the panel.
+    var menu_open = false;
     var pending: enum { none, submit, cancel } = .none;
     /// When Esc closed the panel, until its key-up has been seen.
     var escape_closed_ms: ?i64 = null;
-    var place_buf: [64]u8 = undefined;
-    var place_len: usize = 0;
+
+    /// The menu item for a new agent. Also what `selectedTag` answers with
+    /// nothing selected, which then reads as a new agent too.
+    const new_tag: isize = -1;
     var global_block: objc.Block = undefined;
     var local_block: objc.Block = undefined;
 
@@ -255,32 +340,34 @@ const AppKit = struct {
     }
 
     fn closesPanel(event: Id) bool {
-        return open and send(u16, event, "keyCode", .{}) == escape_key_code;
+        return open and !menu_open and send(u16, event, "keyCode", .{}) == escape_key_code;
     }
 
     fn isOpen() bool {
         return open;
     }
 
-    fn show(place: []const u8, colors: Colors) bool {
+    fn show(choices: Choices, colors: Colors) bool {
         const pool = objc.Pool.push();
         defer pool.pop();
         if (!create()) {
             log.warn("quick entry panel unavailable", .{});
             return false;
         }
-        place_len = @min(place.len, place_buf.len);
-        @memcpy(place_buf[0..place_len], place[0..place_len]);
-        ready = false;
         pending = .none;
+        menu_open = false;
         escape_closed_ms = null;
         applyColors(colors);
         send(void, text, "setString:", .{objc.string("")});
+        fillPicker(choices);
+        send(void, name_field, "setStringValue:", .{nsString(choices.new_name)});
+        // By what the menu ended up on: an agent it doesn't list reads as new.
+        send(void, name_field, "setHidden:", .{send(isize, picker, "selectedTag", .{}) != new_tag});
 
         const frame = panelFrame(pointerScreen(), 0);
         send(void, panel, "setFrame:display:", .{ frame.x, frame.y, frame.w, frame.h, false });
         fitHeight();
-        layoutCaption();
+        layoutRow();
         // Regardless: Cadre is usually not the active app here, and stays so.
         send(void, panel, "orderFrontRegardless", .{});
         send(void, panel, "makeKeyWindow", .{});
@@ -306,15 +393,6 @@ const AppKit = struct {
         send(void, panel, "makeKeyWindow", .{});
     }
 
-    fn setReady(now_ready: bool) void {
-        if (now_ready == ready) return;
-        ready = now_ready;
-        if (!open) return;
-        const pool = objc.Pool.push();
-        defer pool.pop();
-        layoutCaption();
-    }
-
     fn take(allocator: std.mem.Allocator) ?Event {
         const kind = pending;
         if (kind == .none) return null;
@@ -328,7 +406,15 @@ const AppKit = struct {
             log.warn("failed to copy the quick entry text: {}", .{err});
             return .cancel;
         };
-        return .{ .submit = copy };
+        const tag = send(isize, picker, "selectedTag", .{});
+        if (tag > 0) return .{ .submit = .{ .text = copy, .target = .{ .agent = @intCast(tag - 1) } } };
+        const name_utf8 = send(?[*:0]const u8, send(Id, name_field, "stringValue", .{}), "UTF8String", .{}) orelse "";
+        const name = allocator.dupe(u8, std.mem.span(name_utf8)) catch |err| {
+            log.warn("failed to copy the quick entry agent's name: {}", .{err});
+            allocator.free(copy);
+            return .cancel;
+        };
+        return .{ .submit = .{ .text = copy, .target = .{ .new = name } } };
     }
 
     fn swallowsKey(escape_up: bool) bool {
@@ -423,11 +509,37 @@ const AppKit = struct {
         send(void, view, "setDrawsBackground:", .{false});
         send(void, view, "setTextContainerInset:", .{ inset_w_pt, inset_h_pt });
         if (send(Id, cls("NSFont"), "systemFontOfSize:", .{font_pt})) |font| send(void, view, "setFont:", .{font});
-        send(void, view, "setDelegate:", .{send(Id, send(Id, delegate_cls, "alloc", .{}), "init", .{})});
+        const delegate = send(Id, send(Id, delegate_cls, "alloc", .{}), "init", .{});
+        send(void, view, "setDelegate:", .{delegate});
         send(void, scroll, "setDocumentView:", .{view});
         send(void, content, "addSubview:", .{scroll});
 
-        status = makeLabel(content);
+        // The caption row: the agent menu, a new agent's name, the key hint.
+        const small_font = send(Id, cls("NSFont"), "systemFontOfSize:", .{control_font_pt});
+        const menu_button = send(Id, objc.alloc("NSPopUpButton"), "initWithFrame:pullsDown:", .{ @as(f64, 0), @as(f64, 0), picker_max_pt, @as(f64, 22), false }) orelse return false;
+        send(void, menu_button, "setControlSize:", .{@as(usize, 1)}); // NSControlSizeSmall
+        if (small_font) |font| send(void, menu_button, "setFont:", .{font});
+        send(void, menu_button, "setTarget:", .{delegate});
+        send(void, menu_button, "setAction:", .{@as(Id, @ptrCast(objc.runtime.sel_registerName("agentPicked:")))});
+        const menu = send(Id, menu_button, "menu", .{});
+        // Folder headings are items switched off; AppKit would switch them on.
+        send(void, menu, "setAutoenablesItems:", .{false});
+        send(void, menu, "setDelegate:", .{delegate});
+        send(void, content, "addSubview:", .{menu_button});
+
+        const field = send(Id, objc.alloc("NSTextField"), "initWithFrame:", .{ @as(f64, 0), @as(f64, 0), name_w_pt, @as(f64, 19) }) orelse return false;
+        send(void, field, "setControlSize:", .{@as(usize, 1)});
+        if (small_font) |font| send(void, field, "setFont:", .{font});
+        send(void, field, "setBezelStyle:", .{@as(usize, 1)}); // NSTextFieldRoundedBezel
+        const cell = send(Id, field, "cell", .{});
+        send(void, cell, "setUsesSingleLineMode:", .{true});
+        send(void, cell, "setScrollable:", .{true});
+        send(void, field, "setDelegate:", .{delegate});
+        send(void, field, "setHidden:", .{true});
+        send(void, content, "addSubview:", .{field});
+
+        picker = menu_button;
+        name_field = field;
         hint = makeLabel(content);
         send(void, hint, "setStringValue:", .{objc.string(hint_text)});
         send(void, hint, "sizeToFit", .{});
@@ -454,7 +566,6 @@ const AppKit = struct {
         send(void, layer, "setBorderColor:", .{send(Id, color(colors.border), "CGColor", .{})});
         send(void, text, "setTextColor:", .{color(colors.text)});
         send(void, text, "setInsertionPointColor:", .{color(colors.caret)});
-        send(void, status, "setTextColor:", .{color(colors.caption)});
         send(void, hint, "setTextColor:", .{color(colors.caption)});
         // Scroller and selection in the theme's light or dark, whatever the
         // system is set to (as platform/macos_titlebar.zig does for windows).
@@ -505,25 +616,78 @@ const AppKit = struct {
         send(void, panel, "setFrame:display:", .{ frame.x, frame.y, frame.w, h, true });
     }
 
-    /// The caption row: where Claude is starting and whether it is up on the
-    /// left, what the keys do on the right (left out when both don't fit).
-    fn layoutCaption() void {
-        const state = if (ready) "Claude is ready" else "starting Claude\u{2026}";
-        var buf: [160]u8 = undefined;
-        const line = std.fmt.bufPrintZ(&buf, "{s}  \u{00B7}  {s}", .{ place_buf[0..place_len], state }) catch |err| blk: {
-            log.warn("quick entry caption left out the folder: {}", .{err});
-            break :blk state;
-        };
-        send(void, status, "setStringValue:", .{objc.string(line.ptr)});
-        send(void, status, "sizeToFit", .{});
+    /// The caption row: the agent menu on the left, a new agent's name beside
+    /// it while that is what is picked, and what the keys do on the right
+    /// (left out when it doesn't fit).
+    fn layoutRow() void {
         const width = send(NSRect, panel, "frame", .{}).w;
-        const status_size = send(NSRect, status, "frame", .{});
-        const hint_size = send(NSRect, hint, "frame", .{});
         const left = pad_pt + inset_w_pt;
-        send(void, status, "setFrameOrigin:", .{ left, (caption_h_pt - status_size.h) / 2 });
+        send(void, picker, "sizeToFit", .{});
+        const fitted = send(NSRect, picker, "frame", .{});
+        const picker_w = @min(fitted.w, picker_max_pt);
+        send(void, picker, "setFrame:", .{ left, (caption_h_pt - fitted.h) / 2, picker_w, fitted.h });
+        var x = left + picker_w + row_gap_pt;
+        if (!send(bool, name_field, "isHidden", .{})) {
+            const name_h = send(NSRect, name_field, "frame", .{}).h;
+            send(void, name_field, "setFrame:", .{ x, (caption_h_pt - name_h) / 2, name_w_pt, name_h });
+            x += name_w_pt + row_gap_pt;
+        }
+        const hint_size = send(NSRect, hint, "frame", .{});
         const hint_x = width - left - hint_size.w;
         send(void, hint, "setFrameOrigin:", .{ hint_x, (caption_h_pt - hint_size.h) / 2 });
-        send(void, hint, "setHidden:", .{hint_x < left + status_size.w + pad_pt});
+        send(void, hint, "setHidden:", .{hint_x < x + pad_pt});
+    }
+
+    /// The agent menu: a new agent first, then the running ones under their
+    /// folders' names. Items go into the menu itself: the button's own
+    /// `addItemWithTitle:` drops an earlier item of the same title, and
+    /// several agents share a name.
+    fn fillPicker(choices: Choices) void {
+        const menu = send(Id, picker, "menu", .{});
+        send(void, menu, "removeAllItems", .{});
+        var buf: [96]u8 = undefined;
+        const new_title: []const u8 = std.fmt.bufPrint(&buf, "New agent in {s}\u{2026}", .{choices.place}) catch |err| blk: {
+            log.warn("quick entry menu left out the folder: {}", .{err});
+            break :blk "New agent\u{2026}";
+        };
+        addItem(menu, new_title, new_tag, true, 0);
+        send(void, menu, "addItem:", .{send(Id, cls("NSMenuItem"), "separatorItem", .{})});
+        var folder: ?[]const u8 = null;
+        for (choices.agents) |agent| {
+            if (folder == null or !eql(folder.?, agent.folder)) {
+                addItem(menu, agent.folder, 0, false, 0);
+                folder = agent.folder;
+            }
+            addItem(menu, agent.name, agentTag(agent.id), true, 1);
+        }
+        const tag = if (choices.picked) |id| agentTag(id) else new_tag;
+        if (!send(bool, picker, "selectItemWithTag:", .{tag})) _ = send(bool, picker, "selectItemWithTag:", .{new_tag});
+    }
+
+    /// Above the tags of the items that aren't agents (0, and `new_tag`).
+    fn agentTag(id: usize) isize {
+        return @intCast(id + 1);
+    }
+
+    fn addItem(menu: Id, title: []const u8, tag: isize, enabled: bool, indent: isize) void {
+        const item = send(Id, objc.alloc("NSMenuItem"), "initWithTitle:action:keyEquivalent:", .{ nsString(title), @as(Id, null), objc.string("") });
+        send(void, item, "setTag:", .{tag});
+        send(void, item, "setEnabled:", .{enabled});
+        send(void, item, "setIndentationLevel:", .{indent});
+        send(void, menu, "addItem:", .{item});
+        send(void, item, "release", .{});
+    }
+
+    /// An autoreleased NSString of `s`, cut to fit; "?" when `s` isn't text
+    /// (AppKit takes no nil title).
+    fn nsString(s: []const u8) Id {
+        var buf: [96]u8 = undefined;
+        var len = @min(s.len, buf.len - 1);
+        // Not in the middle of a character.
+        while (len > 0 and len < s.len and (s[len] & 0xC0) == 0x80) len -= 1;
+        @memcpy(buf[0..len], s[0..len]);
+        buf[len] = 0;
+        return objc.string(buf[0..len :0].ptr) orelse objc.string("?");
     }
 
     // Both classes are built at runtime (no Objective-C sources in the build).
@@ -558,13 +722,15 @@ const AppKit = struct {
     /// chain an Edit menu would use starts from whichever window AppKit
     /// counts as key, which need not be this one.
     fn perform(edit: Edit) void {
+        // The name field's editor while a name is being written.
+        const editing = send(Id, name_field, "currentEditor", .{}) orelse text;
         switch (edit) {
-            .select_all => send(void, text, "selectAll:", .{@as(Id, null)}),
-            .copy => send(void, text, "copy:", .{@as(Id, null)}),
-            .cut => send(void, text, "cut:", .{@as(Id, null)}),
-            .paste => send(void, text, "paste:", .{@as(Id, null)}),
+            .select_all => send(void, editing, "selectAll:", .{@as(Id, null)}),
+            .copy => send(void, editing, "copy:", .{@as(Id, null)}),
+            .cut => send(void, editing, "cut:", .{@as(Id, null)}),
+            .paste => send(void, editing, "paste:", .{@as(Id, null)}),
             .undo, .redo => {
-                const undo = send(Id, text, "undoManager", .{});
+                const undo = send(Id, editing, "undoManager", .{});
                 if (edit == .undo) {
                     if (send(bool, undo, "canUndo", .{})) send(void, undo, "undo", .{});
                 } else {
@@ -580,6 +746,10 @@ const AppKit = struct {
         const new_cls = objc.runtime.objc_allocateClassPair(objc.runtime.objc_getClass("NSObject"), name, 0) orelse return null;
         _ = objc.runtime.class_addMethod(new_cls, objc.runtime.sel_registerName("textView:doCommandBySelector:"), @ptrCast(&doCommandBySelector), "B@:@:");
         _ = objc.runtime.class_addMethod(new_cls, objc.runtime.sel_registerName("textDidChange:"), @ptrCast(&textDidChange), "v@:@");
+        _ = objc.runtime.class_addMethod(new_cls, objc.runtime.sel_registerName("agentPicked:"), @ptrCast(&agentPicked), "v@:@");
+        _ = objc.runtime.class_addMethod(new_cls, objc.runtime.sel_registerName("control:textView:doCommandBySelector:"), @ptrCast(&nameFieldCommand), "B@:@@:");
+        _ = objc.runtime.class_addMethod(new_cls, objc.runtime.sel_registerName("menuWillOpen:"), @ptrCast(&menuWillOpen), "v@:@");
+        _ = objc.runtime.class_addMethod(new_cls, objc.runtime.sel_registerName("menuDidClose:"), @ptrCast(&menuDidClose), "v@:@");
         objc.runtime.objc_registerClassPair(new_cls);
         return @ptrCast(new_cls);
     }
@@ -593,6 +763,7 @@ const AppKit = struct {
             .pass => return 0,
             .ignore => {},
             .newline => send(void, text_view, "insertNewlineIgnoringFieldEditor:", .{@as(Id, null)}),
+            .pick => send(void, picker, "performClick:", .{@as(Id, null)}),
             .submit => close(.submit),
             .cancel => close(.cancel),
         }
@@ -601,6 +772,33 @@ const AppKit = struct {
 
     fn textDidChange(_: Id, _: Id, _: Id) callconv(.c) void {
         fitHeight();
+    }
+
+    /// An agent picked in the menu. A new one: its name, selected, to keep or
+    /// write over, and Return goes on to the text. Else straight back there.
+    fn agentPicked(_: Id, _: Id, _: Id) callconv(.c) void {
+        const new = send(isize, picker, "selectedTag", .{}) == new_tag;
+        if (!new) _ = send(bool, panel, "makeFirstResponder:", .{text});
+        send(void, name_field, "setHidden:", .{!new});
+        layoutRow();
+        if (new) _ = send(bool, panel, "makeFirstResponder:", .{name_field});
+    }
+
+    fn nameFieldCommand(_: Id, _: Id, _: Id, _: Id, selector: Id) callconv(.c) u8 {
+        switch (nameCommand(std.mem.span(objc.runtime.sel_getName(@ptrCast(selector))))) {
+            .pass => return 0,
+            .cancel => close(.cancel),
+            .done => _ = send(bool, panel, "makeFirstResponder:", .{text}),
+        }
+        return 1;
+    }
+
+    fn menuWillOpen(_: Id, _: Id, _: Id) callconv(.c) void {
+        menu_open = true;
+    }
+
+    fn menuDidClose(_: Id, _: Id, _: Id) callconv(.c) void {
+        menu_open = false;
     }
 };
 
@@ -649,6 +847,42 @@ test "command: Return sends what is written, a modified Return breaks the line, 
     try testing.expectEqual(Command.pass, command("deleteBackward:", false, false, true));
     try testing.expectEqual(Command.pass, command("moveWordLeft:", false, true, true));
     try testing.expectEqual(Command.pass, command("insertNewlineIgnoringFieldEditor:", false, true, true));
+    // Tab is no use in a prompt: it opens the agent menu.
+    try testing.expectEqual(Command.pick, command("insertTab:", false, false, true));
+    try testing.expectEqual(Command.pick, command("insertBacktab:", true, false, false));
+}
+
+test "nameCommand: Return and Tab settle the name, Esc cancels the entry" {
+    try testing.expectEqual(NameCommand.done, nameCommand("insertNewline:"));
+    try testing.expectEqual(NameCommand.done, nameCommand("insertTab:"));
+    try testing.expectEqual(NameCommand.cancel, nameCommand("cancelOperation:"));
+    try testing.expectEqual(NameCommand.pass, nameCommand("deleteBackward:"));
+}
+
+test "agents are listed by folder, then name, case aside" {
+    var agents = [_]Agent{
+        .{ .id = 4, .name = "dev", .folder = "kimoyo" },
+        .{ .id = 9, .name = "dev", .folder = "cadre" },
+        .{ .id = 2, .name = "Brobro-random-2", .folder = "kimoyo" },
+        .{ .id = 7, .name = "brobro-random", .folder = "kimoyo" },
+        .{ .id = 1, .name = "dev", .folder = "Kimoyo" },
+        .{ .id = 3, .name = "dev", .folder = "kimoyo" },
+    };
+    std.mem.sort(Agent, &agents, {}, agentLessThan);
+    const want = [_]usize{ 9, 1, 7, 2, 3, 4 };
+    for (want, agents) |id, agent| try testing.expectEqual(id, agent.id);
+}
+
+test "agentName keeps what a shell and Dispatch take as a name" {
+    var buf: [agent_name_max]u8 = undefined;
+    try testing.expectEqualStrings("brobro-random-2", agentName(&buf, "brobro-random-2"));
+    try testing.expectEqualStrings("food.log_v2", agentName(&buf, "  food.log_v2\n"));
+    // Blanks and anything a shell would read become dashes; none at the ends.
+    try testing.expectEqualStrings("my-agent", agentName(&buf, "my agent!"));
+    try testing.expectEqualStrings("x--rm--rf", agentName(&buf, "--x; rm -rf"));
+    try testing.expectEqualStrings("", agentName(&buf, " ... "));
+    try testing.expectEqualStrings("", agentName(&buf, ""));
+    try testing.expectEqual(@as(usize, agent_name_max), agentName(&buf, "a" ** 100).len);
 }
 
 test "keyEquivalent: the Cmd editing keys, and nothing else" {

@@ -1187,8 +1187,8 @@ const QuickEntry = struct {
     /// of the grid (hidden) while the panel is up, and shown when the text is
     /// sent.
     session_id: usize,
-    /// It goes to the quick entry agent already running, not one started for
-    /// it: Esc leaves that terminal alone, and its Claude has the skill.
+    /// It goes to an agent already running, not one started for it: Esc
+    /// leaves that terminal alone, and no skill is typed into its Claude.
     reused: bool = false,
     /// Sent before Claude's input box was up: pasted once it is. Owned. Null
     /// exactly while the panel is up.
@@ -1203,8 +1203,10 @@ const QuickEntry = struct {
 /// What the quick entry's terminal runs once its shell is up, followed by
 /// `--name` and the agent's name.
 const quick_entry_command = "claude";
-/// The one agent every quick entry goes to (the session name Claude shows in
-/// its title, so the name on the terminal too), started when none is running.
+/// The agent quick entries go to unless another is picked in the panel (the
+/// session name Claude shows in its title, so the name on the terminal too),
+/// and what a new one is called, with a number once that is taken
+/// (`freeAgentName`).
 const quick_entry_agent_name = "brobro-random";
 /// Typed into a new quick entry agent's input before the first text is
 /// pasted: it is the brobro skill (kimoyo's `.claude/skills/brobro`) in its
@@ -1212,12 +1214,41 @@ const quick_entry_agent_name = "brobro-random";
 /// on the topic), and stays loaded for the texts after.
 const quick_entry_skill = "/brobro random ";
 
-/// Whether the agent in `session`'s terminal goes by `name`. Case aside, as
-/// the hidden-terminals switcher sorts names.
-fn agentNamed(session: *const SessionState, name: []const u8) bool {
-    if (!session.spawned or session.dead) return false;
-    return std.ascii.eqlIgnoreCase(session.title orelse return false, name);
+/// A name no terminal's agent goes by yet, written into `buf`: `base`, or
+/// `base` with a number after it (`base-2`, `base-3`, ...), as Cadre Dispatch
+/// numbers the agents it starts. Case aside: Dispatch tells the agents in a
+/// folder apart by name alone.
+fn freeAgentName(buf: []u8, base: []const u8, sessions: []const *SessionState) []const u8 {
+    var n: usize = 1;
+    while (true) : (n += 1) {
+        const name = (if (n == 1) std.fmt.bufPrint(buf, "{s}", .{base}) else std.fmt.bufPrint(buf, "{s}-{d}", .{ base, n })) catch |err| {
+            log.warn("agent name {s}-{d} doesn't fit: {}", .{ base, n, err });
+            return base;
+        };
+        if (!agentNameTaken(sessions, name)) return name;
+    }
 }
+
+fn agentNameTaken(sessions: []const *SessionState, name: []const u8) bool {
+    for (sessions) |session| {
+        if (!session.spawned) continue;
+        if (std.ascii.eqlIgnoreCase(session.title orelse continue, name)) return true;
+    }
+    return false;
+}
+
+/// The agent a quick entry goes to unless another is picked: the one the last
+/// entry went to (`last`), or else the one named `quick_entry_agent_name`.
+/// Null with neither among `agents`: a new one, then.
+fn defaultQuickAgent(agents: []const quick_panel.Agent, last: ?usize) ?usize {
+    var named: ?usize = null;
+    for (agents) |agent| {
+        if (agent.id == last) return agent.id;
+        if (named == null and std.ascii.eqlIgnoreCase(agent.name, quick_entry_agent_name)) named = agent.id;
+    }
+    return named;
+}
+
 /// Claude's input box has to stay on screen this long before text is pasted
 /// into it: its first paint can come in pieces. By-eye knob.
 const quick_entry_settle_ms: i64 = 150;
@@ -1285,6 +1316,13 @@ const App = struct {
     pending_drag_out: ?DragOutRequest,
     /// Recently closed terminals for Cmd+Shift+T, newest last. In memory only.
     closed_terminals: ClosedTerminals,
+    /// The terminal (`SessionState.id`) the last quick entry went to: the
+    /// next one's too, while its agent runs. In memory only.
+    quick_last: ?usize = null,
+    /// The name the quick entry panel offers for a new agent. A Claude started
+    /// ahead of the text (`QuickEntry.reused` false) runs under it.
+    quick_new_name: [quick_panel.agent_name_max + 8]u8 = undefined,
+    quick_new_name_len: usize = 0,
 
     fn focusedWindow(self: *App) *Window {
         return self.last_focused orelse self.windows.items[0];
@@ -1462,28 +1500,75 @@ const App = struct {
     }
 
     /// The quick entry shortcut fired (platform/macos_hotkey.zig): put the
-    /// panel up over whatever app the user is in, for the quick entry agent
-    /// wherever it runs, or for one started in the window last used. Cadre
-    /// itself stays where it is until the text is sent.
+    /// panel up over whatever app the user is in, offering every named agent
+    /// in any window and a new one. It comes up for the agent the last entry
+    /// went to, or the one named `quick_entry_agent_name`; with neither
+    /// running, for a new one, whose Claude starts now in the window last
+    /// used, so it boots while the text is being written. Cadre itself stays
+    /// where it is until the text is sent.
     fn openQuickEntry(self: *App, now: i64) void {
         if (self.windows.items.len == 0 or self.quit_teardown.active) return;
         // One at a time: a panel already up gets the keyboard back.
         if (quick_panel.isOpen()) return quick_panel.focus();
-        if (self.quickEntryAgent()) |ref| return ref.window.openQuickEntry(now, ref.idx);
-        self.focusedWindow().openQuickEntry(now, null);
-    }
+        const allocator = self.allocator;
+        const configured = self.config.quick_entry.directory orelse return;
 
-    /// The terminal of the agent quick entries go to, in any window, while
-    /// its Claude is still running there.
-    fn quickEntryAgent(self: *App) ?SessionRef {
+        var agents: std.ArrayList(quick_panel.Agent) = .empty;
+        defer agents.deinit(allocator);
+        // Every terminal an agent has named, as Cadre Dispatch lists them. Not
+        // only those whose title is Claude's right now: a pane attached to a
+        // background session (`claude attach`) never sets one.
         for (self.windows.items) |w| {
-            for (w.sessions, 0..) |session, idx| {
-                if (!agentNamed(session, quick_entry_agent_name)) continue;
-                // The name outlives a Claude that has exited to the shell.
-                if (session.agentInForeground() orelse true) return .{ .window = w, .idx = idx };
+            for (w.sessions) |session| {
+                if (!session.spawned or session.dead) continue;
+                agents.append(allocator, .{
+                    .id = session.id,
+                    .name = session.title orelse continue,
+                    .folder = session.cwd_basename orelse "~",
+                }) catch |err| {
+                    log.warn("quick entry: failed to list an agent: {}", .{err});
+                };
             }
         }
-        return null;
+        std.mem.sort(quick_panel.Agent, agents.items, {}, quick_panel.agentLessThan);
+
+        const new_name = freeAgentName(&self.quick_new_name, quick_entry_agent_name, self.pool.items);
+        self.quick_new_name_len = new_name.len;
+        var last = self.quick_last;
+        const running: ?SessionRef = while (true) {
+            const id = defaultQuickAgent(agents.items, last) orelse break null;
+            const ref = self.findSession(id) orelse break null;
+            // The name outlives a Claude that has exited to the shell.
+            if (ref.window.sessions[ref.idx].agentInForeground() orelse true) break ref;
+            // The last entry's agent has: the one by the name, if it runs.
+            if (last == null) break null;
+            last = null;
+        };
+        const picked: ?usize = if (running) |ref| ref.window.sessions[ref.idx].id else null;
+        const w = if (running) |ref| ref.window else self.focusedWindow();
+        // One still waiting for its Claude (which never came up, say) stops
+        // waiting, and this one takes its place.
+        w.shelveQuickEntry();
+        const theme = &self.theme;
+        if (!quick_panel.show(.{
+            .agents = agents.items,
+            .picked = picked,
+            .new_name = new_name,
+            .place = std.fs.path.basename(configured),
+        }, .{
+            .background = panelRgb(theme.surface(1)),
+            .text = panelRgb(theme.foreground),
+            .caret = panelRgb(theme.accent),
+            .border = panelRgb(theme.chromeBorder()),
+            .caption = panelRgb(theme.chromeTextDim()),
+        })) return;
+        log.info("quick entry: {d} agents on offer, session {?d} picked", .{ agents.items.len, picked });
+        if (picked) |id| {
+            w.quick = .{ .session_id = id, .reused = true };
+            return;
+        }
+        const id = w.startQuickAgent(new_name, now) orelse return quick_panel.hide();
+        w.quick = .{ .session_id = id };
     }
 
     /// Return or Esc in the quick entry panel, for the window whose entry it is.
@@ -1494,14 +1579,58 @@ const App = struct {
         } else null;
         switch (event) {
             .cancel => if (owner) |w| w.cancelQuickEntry(),
-            .submit => |raw| {
-                defer allocator.free(raw);
+            .submit => |sent| {
+                defer allocator.free(sent.text);
+                defer switch (sent.target) {
+                    .new => |name| allocator.free(name),
+                    .agent => {},
+                };
                 const w = owner orelse return;
-                const text = (ui_mod.composer.normalizeSubmitText(allocator, raw) catch |err| blk: {
+                const text = (ui_mod.composer.normalizeSubmitText(allocator, sent.text) catch |err| blk: {
                     log.warn("failed to prepare quick entry text: {}", .{err});
                     break :blk null;
                 }) orelse return w.cancelQuickEntry();
-                w.submitQuickEntry(text, now);
+                const home = self.quickEntryFor(w, sent.target, now) orelse return allocator.free(text);
+                home.submitQuickEntry(text, now);
+            },
+        }
+    }
+
+    /// The window holding the quick entry (`Window.quick`) for `target`, as
+    /// picked in the panel: `owner`, when that is the agent the panel came up
+    /// for. Any other takes that entry's place: a running agent's window, or
+    /// the window last used, with a Claude started in it under the name
+    /// written. Null (after a toast) when there is nowhere to send to.
+    fn quickEntryFor(self: *App, owner: *Window, target: quick_panel.Target, now: i64) ?*Window {
+        const current = owner.quick orelse return null;
+        switch (target) {
+            .agent => |id| {
+                if (current.reused and current.session_id == id) return owner;
+                owner.cancelQuickEntry();
+                const ref = self.findSession(id) orelse {
+                    log.warn("quick entry: session {d} is gone", .{id});
+                    owner.ui.showToast("Quick entry: that agent has closed", now);
+                    return null;
+                };
+                ref.window.shelveQuickEntry();
+                ref.window.quick = .{ .session_id = id, .reused = true };
+                return ref.window;
+            },
+            .new => |written| {
+                const offered = self.quick_new_name[0..self.quick_new_name_len];
+                var written_buf: [quick_panel.agent_name_max]u8 = undefined;
+                const usable = quick_panel.agentName(&written_buf, written);
+                const wanted = if (usable.len == 0) offered else usable;
+                // The Claude started ahead of the text runs under that name.
+                if (!current.reused and std.mem.eql(u8, wanted, offered)) return owner;
+                owner.cancelQuickEntry();
+                var name_buf: [quick_panel.agent_name_max + 8]u8 = undefined;
+                const name = freeAgentName(&name_buf, wanted, self.pool.items);
+                const w = self.focusedWindow();
+                w.shelveQuickEntry();
+                const id = w.startQuickAgent(name, now) orelse return null;
+                w.quick = .{ .session_id = id };
+                return w;
             },
         }
     }
@@ -2808,39 +2937,29 @@ const Window = struct {
         return if (self.quick) |quick| quick.text == null else false;
     }
 
-    /// The quick entry shortcut: put the panel up for the quick entry agent
-    /// in `agent`, or, with none running, start Claude for it in a terminal
-    /// kept out of the grid, so Claude boots while the text is being written,
-    /// nothing in the window moves until it is sent, and Esc leaves no trace.
-    fn openQuickEntry(self: *Window, now: i64, agent: ?usize) void {
+    /// Start Claude as `name` in the quick entry folder, in a terminal kept
+    /// out of the grid: nothing in the window moves until a text is sent to
+    /// it, and Esc leaves no trace. That terminal's `SessionState.id`, or
+    /// null (after a toast) when it couldn't be started.
+    fn startQuickAgent(self: *Window, name: []const u8, now: i64) ?usize {
         const app = self.app;
         const allocator = app.allocator;
         const sessions = self.sessions;
-        const configured = app.config.quick_entry.directory orelse return;
-        // One still waiting for its Claude (which never came up, say) stops
-        // waiting, and this one takes its place.
-        self.shelveQuickEntry();
-
-        if (agent) |idx| {
-            if (!self.showQuickPanel(configured)) return;
-            self.quick = .{ .session_id = sessions[idx].id, .reused = true };
-            log.info("quick entry: for {s} (session {d})", .{ quick_entry_agent_name, sessions[idx].id });
-            return;
-        }
+        const configured = app.config.quick_entry.directory orelse return null;
 
         const dir = worktree.resolveConfigDir(allocator, std.posix.getenv("HOME") orelse "", configured) catch |err| {
             log.warn("quick entry: failed to resolve directory {s}: {}", .{ configured, err });
-            return;
+            return null;
         };
         defer allocator.free(dir);
         if (validateExternalSpawnCwd(dir) != null) {
             log.warn("quick entry: [quick_entry] directory {s} is not a folder", .{dir});
             self.ui.showToast("Quick entry: folder not found", now);
-            return;
+            return null;
         }
         const dir_buf = allocZ(allocator, dir) catch |err| {
             log.warn("quick entry: failed to allocate directory: {}", .{err});
-            return;
+            return null;
         };
         defer allocator.free(dir_buf);
         const dir_z: [:0]const u8 = dir_buf[0..dir.len :0];
@@ -2850,24 +2969,20 @@ const Window = struct {
         while (slot > 0 and sessions[slot - 1].spawned) slot -= 1;
         if (slot == 0) {
             self.ui.showToast("All terminals in use", now);
-            return;
+            return null;
         }
         const session = sessions[slot - 1];
 
         // Run by the shell's rc once it has loaded, like a restored terminal's
         // resume command: never typed into the PTY, so nothing can eat it.
-        const command = allocator.dupe(u8, quick_entry_command ++ " --name " ++ quick_entry_agent_name) catch |err| {
+        // `name` is safe in a shell command (`quick_panel.agentName`).
+        const command = std.fmt.allocPrint(allocator, quick_entry_command ++ " --name {s}", .{name}) catch |err| {
             log.warn("quick entry: failed to allocate command: {}", .{err});
-            return;
+            return null;
         };
         if (session.resume_cmd) |old| allocator.free(old);
         session.resume_cmd = command;
 
-        if (!self.showQuickPanel(configured)) {
-            allocator.free(command);
-            session.resume_cmd = null;
-            return;
-        }
         session.hidden = true;
         session.ensureSpawnedFresh(dir_z, &app.loop) catch |err| {
             log.warn("quick entry: failed to start a terminal in {s}: {}", .{ dir, err });
@@ -2877,25 +2992,13 @@ const Window = struct {
                 allocator.free(cmd);
                 session.resume_cmd = null;
             }
-            quick_panel.hide();
             self.ui.showToast("Quick entry: failed to start a terminal", now);
-            return;
+            return null;
         };
-        self.quick = .{ .session_id = session.id };
-        log.info("quick entry: starting {s} as {s} in {s} (session {d})", .{ quick_entry_command, quick_entry_agent_name, dir, session.id });
+        const id = session.id;
+        log.info("quick entry: starting {s} as {s} in {s} (session {d})", .{ quick_entry_command, name, dir, id });
         compactSessions(sessions, self.session_interaction_component.viewSlice(), &self.render_cache, &self.anim_state);
-    }
-
-    /// Put the quick entry panel up, captioned with the folder's name.
-    fn showQuickPanel(self: *Window, configured: []const u8) bool {
-        const theme = &self.app.theme;
-        return quick_panel.show(std.fs.path.basename(configured), .{
-            .background = panelRgb(theme.surface(1)),
-            .text = panelRgb(theme.foreground),
-            .caret = panelRgb(theme.accent),
-            .border = panelRgb(theme.chromeBorder()),
-            .caption = panelRgb(theme.chromeTextDim()),
-        });
+        return id;
     }
 
     /// Return in the quick entry panel: bring Cadre forward on the terminal
@@ -2910,6 +3013,7 @@ const Window = struct {
         };
         quick.text = text;
         const session_id = quick.session_id;
+        self.app.quick_last = session_id;
         const idx = findSessionIndexById(self.sessions, session_id) orelse return self.tickQuickEntry(now);
         // Sent from Chrome: Dispatch's side panel there shows the agent, so
         // Cadre stays behind and the terminal stays out of the grid.
@@ -2965,7 +3069,7 @@ const Window = struct {
 
         // ponytail: waits for as long as the terminal lives. A Claude that
         // never starts holds the text until the next quick entry shelves it.
-        const text = quick.text orelse return quick_panel.setReady(ready);
+        const text = quick.text orelse return;
         if (!ready) return;
         const dispatch = quick.dispatch;
         const reused = quick.reused;
@@ -5926,20 +6030,37 @@ fn testSession(s: *SessionState, id: usize, order_seq: u64, spawned: bool, hidde
     s.persist_index = id;
 }
 
-test "agentNamed finds the quick entry agent in a live terminal only" {
-    var s: SessionState = undefined;
-    testSession(&s, 1, 1, true, true); // hidden terminals count too
-    s.title = null;
-    try std.testing.expect(!agentNamed(&s, "brobro-random"));
-    s.title = "Brobro-Random";
-    try std.testing.expect(agentNamed(&s, "brobro-random"));
-    try std.testing.expect(!agentNamed(&s, "brobro"));
-    s.dead = true;
-    try std.testing.expect(!agentNamed(&s, "brobro-random"));
-    // A closed terminal's slot, whatever name is left in it.
-    s.dead = false;
-    s.spawned = false;
-    try std.testing.expect(!agentNamed(&s, "brobro-random"));
+test "freeAgentName numbers a name another terminal's agent already has" {
+    var a: SessionState = undefined;
+    var b: SessionState = undefined;
+    testSession(&a, 1, 1, true, false);
+    testSession(&b, 2, 2, true, true); // hidden terminals count too
+    a.title = null;
+    b.title = null;
+    const sessions = [_]*SessionState{ &a, &b };
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("brobro-random", freeAgentName(&buf, "brobro-random", &sessions));
+    a.title = "Brobro-Random"; // case aside
+    try std.testing.expectEqualStrings("brobro-random-2", freeAgentName(&buf, "brobro-random", &sessions));
+    b.title = "brobro-random-2";
+    try std.testing.expectEqualStrings("brobro-random-3", freeAgentName(&buf, "brobro-random", &sessions));
+    // The plain name is free again once its terminal is closed.
+    a.spawned = false;
+    try std.testing.expectEqualStrings("brobro-random", freeAgentName(&buf, "brobro-random", &sessions));
+}
+
+test "defaultQuickAgent: the last entry's agent, else the one by the name, else a new one" {
+    const agents = [_]quick_panel.Agent{
+        .{ .id = 4, .name = "dev", .folder = "cadre" },
+        .{ .id = 9, .name = "Brobro-Random", .folder = "kimoyo" },
+        .{ .id = 7, .name = "brobro-random-2", .folder = "kimoyo" },
+    };
+    try std.testing.expectEqual(@as(?usize, 9), defaultQuickAgent(&agents, null));
+    try std.testing.expectEqual(@as(?usize, 7), defaultQuickAgent(&agents, 7));
+    try std.testing.expectEqual(@as(?usize, 4), defaultQuickAgent(&agents, 4));
+    // The last one has closed since.
+    try std.testing.expectEqual(@as(?usize, 9), defaultQuickAgent(&agents, 3));
+    try std.testing.expectEqual(@as(?usize, null), defaultQuickAgent(agents[0..1], 3));
 }
 
 test "transferSlot swaps the slot pointers and re-homes the moved session" {
