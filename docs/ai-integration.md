@@ -51,10 +51,16 @@ Input schema:
     "display_name": {
       "type": "string",
       "description": "Optional display label reserved for clients and future Cadre UI."
+    },
+    "run_at_start": {
+      "type": "boolean",
+      "description": "Run command from the shell's startup, once its rc has loaded, instead of typing it into the terminal: nothing shows as typed, and terminal replies can't mix into it. zsh only; command at most 511 bytes. Default false."
     }
   }
 }
 ```
+
+`run_at_start` uses the same path as a restored terminal's resume command (`CADRE_RESUME_CMD`, run by Cadre's zsh startup wrapper). A command typed into a new shell can arrive after replies the terminal sends while the shell starts (tmux asks the terminal what it is), and those replies then show as stray characters in front of it.
 
 Example tool arguments:
 

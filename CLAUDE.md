@@ -229,6 +229,7 @@ The `<= len` pattern is only correct when `pos` represents a position *after* pr
 - Sanitize incoming codepoints before shaping: replace surrogates or values above `0x10_FFFF` with U+FFFD to prevent `utf8CodepointSequenceLength` errors from malformed TTY/OSC output.
 
 ## Known Pitfalls
+- A Cadre whose windows are all covered must still run its frame loop: control requests (Dispatch, `cadre-mcp`) are only answered there. `platform/macos_app_nap.zig` holds an `NSProcessInfo` activity for that; without it macOS napped Cadre a minute after it was covered (every thread at priority 4) and a spawn waited 14 s for the window to be shown. To see after the fact whether Cadre napped: `/usr/bin/log show --predicate 'subsystem == "com.apple.runningboard" AND eventMessage CONTAINS "Set AppNap state" AND eventMessage CONTAINS "com.forketyfork.cadre"'` (`active:Y` is napping), or `ps -M -p <pid>` for the live thread priorities.
 - Session teardown can run twice on error paths (errdefer plus outer defer). Keep `SessionState.deinit` idempotent: destroy textures/fonts/watchers, then null pointers and reset flags; in `main.zig` only deinit sessions that were actually constructed.
 - Running `rg` over the whole $HOME on macOS hits protected directories and can hang/time out; narrow searches to the repo, `/etc`, or specific config paths to avoid permission noise and delays.
 - Do not keep TOML parser-owned maps after `result.deinit()`: duplicate keys and values into your own storage before freeing the parser arena, or later iteration will segfault.

@@ -152,7 +152,7 @@ cadre hook gemini
 }
 ```
 
-`cwd` is required. `command` and `display_name` are optional. On success, the tool returns structured content with `status`, `session_id`, and `slot_index`. If Cadre is not running, the grid is full, `cwd` is invalid, or spawning fails, the tool returns an MCP tool error with a stable `code` and `message`.
+`cwd` is required. `command` and `display_name` are optional. `command` is typed into the new shell, unless `"run_at_start": true` is passed: then the shell runs it once its startup files have loaded, the way a restored terminal resumes its agent, so nothing shows as typed and nothing the terminal answers the shell meanwhile can mix into it (zsh only; 511 bytes at most). On success, the tool returns structured content with `status`, `session_id`, and `slot_index`. If Cadre is not running, the grid is full, `cwd` is invalid, or spawning fails, the tool returns an MCP tool error with a stable `code` and `message`.
 
 `close_session` is the inverse: it closes a terminal session and reclaims its grid slot (the same path as the close-pane keybinding, so the pane is removed rather than left dead). Pass exactly one identifier — the `session_id` returned by `spawn_session`, or a `slot_index`:
 ```json

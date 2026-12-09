@@ -434,6 +434,14 @@ fn writeSpawnInputSchema(json: *std.json.Stringify) !void {
     try json.write("Optional display label reserved for clients and future Cadre UI.");
     try json.endObject();
 
+    try json.objectField("run_at_start");
+    try json.beginObject();
+    try json.objectField("type");
+    try json.write("boolean");
+    try json.objectField("description");
+    try json.write("Run command from the shell's startup, once its rc has loaded, instead of typing it into the terminal: nothing shows as typed, and terminal replies can't mix into it. zsh only; command at most 511 bytes. Default false.");
+    try json.endObject();
+
     try json.endObject();
     try json.endObject();
 }

@@ -10,6 +10,9 @@ pub const max_message_bytes: usize = 64 * 1024;
 const max_state_bytes: usize = 1024 * 1024;
 const max_cwd_bytes: usize = 4096;
 const max_command_bytes: usize = 16 * 1024;
+/// The longest command `run_at_start` takes: what fits CADRE_RESUME_CMD's
+/// buffers in shell.zig (512 bytes with the terminator, 560 with the name).
+pub const max_start_command_bytes: usize = 511;
 const discovery_file_prefix = "cadre_control_";
 const discovery_file_suffix = ".json";
 const control_request_read_timeout_ms: i64 = 2000;
@@ -48,6 +51,11 @@ pub const SpawnRequest = struct {
     cwd: []const u8,
     command: ?[]const u8 = null,
     display_name: ?[]const u8 = null,
+    /// Run `command` from the shell's startup, once its rc has loaded, as a
+    /// restored terminal's resume command is, instead of typing it into the
+    /// terminal: nothing shows as typed, and no reply the terminal sends the
+    /// shell meanwhile can end up in front of it. zsh only.
+    run_at_start: bool = false,
 
     pub fn deinit(self: *SpawnRequest, allocator: std.mem.Allocator) void {
         allocator.free(self.cwd);
@@ -302,6 +310,8 @@ pub const ParseSpawnRequestError = error{
     InvalidCwd,
     InvalidCommand,
     InvalidDisplayName,
+    InvalidRunAtStart,
+    StartCommandTooLong,
     UnknownField,
     OutOfMemory,
 };
@@ -371,10 +381,21 @@ pub fn parseSpawnRequestFromValue(
             continue;
         }
 
+        if (std.mem.eql(u8, key, "run_at_start")) {
+            if (field_value != .bool) return error.InvalidRunAtStart;
+            request.run_at_start = field_value.bool;
+            continue;
+        }
+
         return error.UnknownField;
     }
 
     if (!have_cwd) return error.MissingCwd;
+    if (request.run_at_start) {
+        if (request.command) |command| {
+            if (command.len > max_start_command_bytes) return error.StartCommandTooLong;
+        }
+    }
     return request;
 }
 
@@ -761,6 +782,8 @@ pub fn parseErrorMessage(err: ParseSpawnRequestError) []const u8 {
         error.InvalidCwd => "cwd must be a non-empty string",
         error.InvalidCommand => "command must be a non-empty string when provided",
         error.InvalidDisplayName => "display_name must be a non-empty string when provided",
+        error.InvalidRunAtStart => "run_at_start must be true or false",
+        error.StartCommandTooLong => "command is too long to run at start (511 bytes at most); send it without run_at_start",
         error.UnknownField => "spawn_session contains an unsupported field",
         error.OutOfMemory => "out of memory while parsing spawn_session arguments",
     };
@@ -976,6 +999,10 @@ pub fn controlRequestAlloc(allocator: std.mem.Allocator, request: SpawnRequest) 
     if (request.display_name) |display_name| {
         try json.objectField("display_name");
         try json.write(display_name);
+    }
+    if (request.run_at_start) {
+        try json.objectField("run_at_start");
+        try json.write(true);
     }
     try json.endObject();
     try out.writer.writeByte('\n');
@@ -1336,6 +1363,39 @@ test "parseSpawnRequestFromValue accepts cwd with optional metadata" {
     try std.testing.expectEqualStrings("/tmp", request.cwd);
     try std.testing.expectEqualStrings("pwd", request.command.?);
     try std.testing.expectEqualStrings("Task", request.display_name.?);
+}
+
+test "spawn request: run_at_start round-trips, and only takes a command that fits" {
+    const allocator = std.testing.allocator;
+    const payload = try controlRequestAlloc(allocator, .{ .cwd = "/tmp", .command = "claude --name 'design'", .run_at_start = true });
+    defer allocator.free(payload);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    defer parsed.deinit();
+    var request = try parseSpawnRequestFromValue(allocator, parsed.value);
+    defer request.deinit(allocator);
+    try std.testing.expect(request.run_at_start);
+    try std.testing.expectEqualStrings("claude --name 'design'", request.command.?);
+
+    // Off unless asked for, and left out on the wire then.
+    const plain = try controlRequestAlloc(allocator, .{ .cwd = "/tmp", .command = "pwd" });
+    defer allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "run_at_start") == null);
+
+    const long = "x" ** (max_start_command_bytes + 1);
+    const cases = [_]struct { json: []const u8, err: ParseSpawnRequestError }{
+        .{ .json = "{\"cwd\":\"/tmp\",\"command\":\"pwd\",\"run_at_start\":\"yes\"}", .err = error.InvalidRunAtStart },
+        .{ .json = "{\"cwd\":\"/tmp\",\"run_at_start\":true,\"command\":\"" ++ long ++ "\"}", .err = error.StartCommandTooLong },
+    };
+    for (cases) |case| {
+        var bad = try std.json.parseFromSlice(std.json.Value, allocator, case.json, .{});
+        defer bad.deinit();
+        try std.testing.expectError(case.err, parseSpawnRequestFromValue(allocator, bad.value));
+    }
+    // The same long command is fine typed.
+    var typed = try std.json.parseFromSlice(std.json.Value, allocator, "{\"cwd\":\"/tmp\",\"command\":\"" ++ long ++ "\"}", .{});
+    defer typed.deinit();
+    var typed_request = try parseSpawnRequestFromValue(allocator, typed.value);
+    typed_request.deinit(allocator);
 }
 
 test "parseSpawnRequestFromValue rejects invalid shapes" {

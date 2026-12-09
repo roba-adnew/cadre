@@ -26,6 +26,7 @@ const macos_input = @import("../platform/macos_input_source.zig");
 const macos_titlebar = @import("../platform/macos_titlebar.zig");
 const hotkey = @import("../platform/macos_hotkey.zig");
 const quick_panel = @import("../platform/macos_quick_panel.zig");
+const app_nap = @import("../platform/macos_app_nap.zig");
 
 /// User-facing app name (window title bar, bundle display name). Internal
 /// identifiers (config dir, sockets, tmux prefix, env vars) keep "cadre".
@@ -3166,7 +3167,9 @@ const Window = struct {
             return;
         };
 
-        const command_input = if (pending.request.command) |command| blk: {
+        // Run from the shell's startup (below), or typed into the terminal.
+        const at_start: ?[]const u8 = if (pending.request.run_at_start) pending.request.command else null;
+        const command_input = if (at_start != null) null else if (pending.request.command) |command| blk: {
             break :blk buildQueuedCommand(allocator, command) catch |err| {
                 log.warn("failed to prepare external spawn command: {}", .{err});
                 completeExternalSpawnFailure(pending, .spawn_failed, "failed to prepare command for the new session");
@@ -3190,8 +3193,22 @@ const Window = struct {
         };
 
         const session = sessions[plan.slot_index];
+        if (at_start) |start_command| {
+            const command = allocator.dupe(u8, start_command) catch |err| {
+                log.warn("failed to prepare external spawn command: {}", .{err});
+                completeExternalSpawnFailure(pending, .spawn_failed, "failed to prepare command for the new session");
+                return;
+            };
+            if (session.resume_cmd) |old| allocator.free(old);
+            session.resume_cmd = command;
+        }
         session.ensureSpawnedFresh(cwd_z, &app.loop) catch |err| {
             log.warn("external spawn failed for cwd {s}: {}", .{ pending.request.cwd, err });
+            // Spawn consumes resume_cmd only on success.
+            if (at_start != null) if (session.resume_cmd) |command| {
+                allocator.free(command);
+                session.resume_cmd = null;
+            };
             completeExternalSpawnFailure(pending, .spawn_failed, "failed to spawn terminal session");
             return;
         };
@@ -5551,6 +5568,8 @@ pub fn run() !void {
         }
         tmux.reapDetachedSessions(allocator, keep.items, all_indexed);
     }
+
+    app_nap.disable();
 
     // Quick entry is on when it has a folder to start Claude in.
     if (app.config.quick_entry.directory != null) {
