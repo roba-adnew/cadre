@@ -16,6 +16,7 @@ pub const max_start_command_bytes: usize = 511;
 const discovery_file_prefix = "cadre_control_";
 const discovery_file_suffix = ".json";
 const control_request_read_timeout_ms: i64 = 2000;
+const control_write_timeout_ms: i32 = 5000;
 
 pub const SpawnErrorCode = enum {
     invalid_request,
@@ -959,10 +960,22 @@ fn readLineFromFdWithTimeout(
     return try buffer.toOwnedSlice(allocator);
 }
 
+/// Connections are non-blocking, and a Unix socket's send buffer holds 8 KB on
+/// macOS: a longer reply (`state` with many terminals) fills it before the
+/// client reads, so wait for room instead of giving up mid-reply (which sent
+/// exactly 8192 bytes of JSON).
 fn writeAllFd(fd: posix.fd_t, bytes: []const u8) !void {
     var written: usize = 0;
     while (written < bytes.len) {
-        const n = try posix.write(fd, bytes[written..]);
+        const n = posix.write(fd, bytes[written..]) catch |err| switch (err) {
+            error.WouldBlock => {
+                var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+                // A client that stops reading must not hold the control thread for good.
+                if (try posix.poll(&fds, control_write_timeout_ms) == 0) return error.WriteTimeout;
+                continue;
+            },
+            else => return err,
+        };
         if (n == 0) return error.WriteFailed;
         written += n;
     }
@@ -1633,4 +1646,33 @@ test "reveal request round-trips as op reveal on the close path" {
     var close_parsed = try std.json.parseFromSlice(std.json.Value, allocator, "{\"op\":\"close\",\"session_id\":1}", .{});
     defer close_parsed.deinit();
     try std.testing.expect(!(try parseCloseRequestFromValue(close_parsed.value)).reveal);
+}
+
+test "writeAllFd sends a reply longer than the socket buffer to a late reader" {
+    var fds: [2]posix.fd_t = undefined;
+    if (std.c.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
+    setFdNonBlocking(fds[0], "test writer");
+    const payload = try std.testing.allocator.alloc(u8, 64 * 1024);
+    defer std.testing.allocator.free(payload);
+    @memset(payload, 'x');
+
+    const Reader = struct {
+        fn run(fd: posix.fd_t, got: *usize) void {
+            std.Thread.sleep(50 * std.time.ns_per_ms); // the buffer fills first
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const n = posix.read(fd, &buf) catch return;
+                if (n == 0) return;
+                got.* += n;
+            }
+        }
+    };
+    var got: usize = 0;
+    const reader = try std.Thread.spawn(.{}, Reader.run, .{ fds[1], &got });
+    const result = writeAllFd(fds[0], payload);
+    posix.close(fds[0]); // EOF for the reader
+    reader.join();
+    posix.close(fds[1]);
+    try result;
+    try std.testing.expectEqual(payload.len, got);
 }
