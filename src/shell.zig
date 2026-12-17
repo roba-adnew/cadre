@@ -152,6 +152,7 @@ const cadre_command_script =
     \\        }) + "\n"
     \\
     \\        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    \\        sock.settimeout(2)  # a hung Cadre must not hold a Claude hook
     \\        sock.connect(sock_path)
     \\        sock.sendall(message.encode())
     \\        sock.close()
@@ -171,6 +172,7 @@ const cadre_command_script =
     \\            "session_id": session_id,
     \\        }) + "\n"
     \\        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    \\        sock.settimeout(2)  # a hung Cadre must not hold a Claude hook
     \\        sock.connect(sock_path)
     \\        sock.sendall(message.encode())
     \\        sock.close()
@@ -702,6 +704,7 @@ const cadre_command_script =
     \\        }) + "\n"
     \\        try:
     \\            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    \\            sock.settimeout(2)  # a hung Cadre must not hold a Claude hook
     \\            sock.connect(sock_path)
     \\            sock.sendall(message.encode())
     \\            sock.close()
