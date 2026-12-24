@@ -8,6 +8,7 @@ const geom = @import("../geom.zig");
 const easing = @import("../anim/easing.zig");
 const font_mod = @import("../font.zig");
 const FontVariant = font_mod.Variant;
+const repo_colors = @import("repo_colors.zig");
 const session_state = @import("../session/state.zig");
 const view_state = @import("../ui/session_view_state.zig");
 const primitives = @import("../gfx/primitives.zig");
@@ -811,11 +812,27 @@ fn renderSessionOverlays(
 
     if (is_grid_view) {
         if (view.repo_line) |color| {
-            // In the tile's padding, a point clear of the state border(s).
-            const borders: c_int = if (has_attention and is_focused and frame_window_focused) 2 else 1;
+            const joined = view.repo_join.any();
+            // In the tile's padding, a point clear of the state border(s). A joined
+            // tile keeps to one border so its line meets the neighbour's.
+            const borders: c_int = if (!joined and has_attention and is_focused and frame_window_focused) 2 else 1;
             const inset = border_thickness * borders + dpi.scale(1, ui_scale);
-            const line_rect = Rect{ .x = rect.x + inset, .y = rect.y + inset, .w = rect.w - inset * 2, .h = rect.h - inset * 2 };
-            primitives.drawThickBorder(renderer, line_rect, dpi.scale(1, ui_scale), @max(0, border_radius - inset), color);
+            const thick = dpi.scale(1, ui_scale);
+            if (joined) {
+                var buf: [12]Rect = undefined;
+                _ = c.SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, color.a);
+                for (repo_colors.outline(rect, inset, thick, view.repo_join, &buf)) |part| {
+                    _ = c.SDL_RenderFillRect(renderer, &c.SDL_FRect{
+                        .x = @floatFromInt(part.x),
+                        .y = @floatFromInt(part.y),
+                        .w = @floatFromInt(part.w),
+                        .h = @floatFromInt(part.h),
+                    });
+                }
+            } else {
+                const line_rect = Rect{ .x = rect.x + inset, .y = rect.y + inset, .w = rect.w - inset * 2, .h = rect.h - inset * 2 };
+                primitives.drawThickBorder(renderer, line_rect, thick, @max(0, border_radius - inset), color);
+            }
         }
     }
 

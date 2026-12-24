@@ -573,9 +573,13 @@ SessionState cwd changes -> git_dir.repoKey (hash of the repo's common .git dir,
     v
 Window render, each frame -> App.repo_colors.colorOf (render/repo_colors.zig):
     |                       a colour when another visible terminal in the window
-    |                       has the same key -> SessionViewState.repo_line
+    |                       has the same key -> SessionViewState.repo_line;
+    |                       joinOf: which neighbours share it -> repo_join
+    |                       (settled grid only, none while tiles move)
     v
-renderSessionOverlays draws a 1 pt line in the tile's padding, inside the state border
+renderSessionOverlays draws a 1 pt line in the tile's padding, inside the state
+    border; a joined tile draws only its part of the group's outline
+    (repo_colors.outline), out to its own edge where the neighbour's part goes on
 ```
 
 The four colours are kept per repo for the process's lifetime (not persisted) and
