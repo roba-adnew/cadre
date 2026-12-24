@@ -8,6 +8,7 @@ const pty_mod = @import("../pty.zig");
 const tmux = @import("../tmux.zig");
 const colors_mod = @import("../colors.zig");
 const fs = std.fs;
+const git_dir = @import("../git_dir.zig");
 const cwd_mod = if (builtin.os.tag == .macos) @import("../cwd.zig") else struct {};
 const vt_stream = @import("../vt_stream.zig");
 const osc_title = @import("osc_title.zig");
@@ -144,6 +145,9 @@ pub const SessionState = struct {
     /// Subslice of cwd_path pointing to the basename. Always points within cwd_path's memory.
     /// When cwd_path is freed, this becomes invalid and must not be used.
     cwd_basename: ?[]const u8 = null,
+    /// The git repo cwd_path is in (`git_dir.repoKey`), null outside one.
+    /// ponytail: looked up when the cwd changes, so a `git init` shows after the next `cd`.
+    repo_key: ?u64 = null,
     cwd_last_check: i64 = 0,
     /// Set to true once updateCwd observes a non-root directory. Prevents the transient `/`
     /// that the shell briefly reports during startup from polluting recent_folders.
@@ -438,6 +442,7 @@ pub const SessionState = struct {
             allocator.free(path);
             self.cwd_path = null;
             self.cwd_basename = null;
+            self.repo_key = null;
         }
 
         if (self.process_watcher) |*watcher| {
@@ -863,6 +868,7 @@ pub const SessionState = struct {
         }
         self.cwd_path = new_path;
         self.cwd_basename = basenameForDisplay(new_path);
+        self.repo_key = git_dir.repoKey(self.allocator, new_path);
         self.markDirty();
     }
 
@@ -888,6 +894,7 @@ pub const SessionState = struct {
 
         self.cwd_path = try self.allocator.dupe(u8, path);
         self.cwd_basename = basenameForDisplay(self.cwd_path.?);
+        self.repo_key = git_dir.repoKey(self.allocator, path);
         self.markDirty();
     }
 

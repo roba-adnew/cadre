@@ -11,6 +11,7 @@ const expanding_overlay = @import("expanding_overlay.zig");
 const ExpandingOverlay = expanding_overlay.ExpandingOverlay;
 const button = @import("button.zig");
 const flowing_line = @import("flowing_line.zig");
+const git_dir = @import("../../git_dir.zig");
 
 const log = std.log.scoped(.worktree_overlay);
 
@@ -1491,22 +1492,11 @@ pub const WorktreeOverlayComponent = struct {
         return null;
     }
 
-    const GitContext = struct {
-        gitdir: []const u8,
-        commondir: []const u8,
-        allocator: std.mem.Allocator,
-
-        fn deinit(self: *GitContext) void {
-            self.allocator.free(self.gitdir);
-            self.allocator.free(self.commondir);
-        }
-    };
-
     fn collectFromGitMetadata(self: *WorktreeOverlayComponent, cwd: []const u8) bool {
-        const ctx_opt = self.findGitContext(cwd) catch {
+        const ctx_opt = git_dir.find(self.allocator, cwd) catch {
             return false;
         };
-        var ctx_storage: GitContext = undefined;
+        var ctx_storage: git_dir.GitContext = undefined;
         const ctx = ctx_opt orelse return false;
         ctx_storage = ctx;
         defer ctx_storage.deinit();
@@ -1537,13 +1527,13 @@ pub const WorktreeOverlayComponent = struct {
                 continue;
             };
             defer self.allocator.free(wt_file);
-            const path = self.readTrimmedFile(wt_file) catch {
+            const path = git_dir.readTrimmedFile(self.allocator, wt_file) catch {
                 const gitdir_file = std.fs.path.join(self.allocator, &.{ worktrees_dir_buf, entry.name, "gitdir" }) catch |err| {
                     log.warn("failed to join gitdir path: {}", .{err});
                     continue;
                 };
                 defer self.allocator.free(gitdir_file);
-                const gitdir_path = self.readTrimmedFile(gitdir_file) catch |err| {
+                const gitdir_path = git_dir.readTrimmedFile(self.allocator, gitdir_file) catch |err| {
                     log.warn("failed to read gitdir file: {}", .{err});
                     continue;
                 };
@@ -1562,90 +1552,6 @@ pub const WorktreeOverlayComponent = struct {
         }
 
         return self.worktrees.items.len > 0;
-    }
-
-    fn readTrimmedFile(self: *WorktreeOverlayComponent, path: []const u8) ![]const u8 {
-        const file = try std.fs.openFileAbsolute(path, .{});
-        defer file.close();
-        const contents = try file.readToEndAlloc(self.allocator, 4096);
-        defer self.allocator.free(contents);
-        const trimmed = std.mem.trim(u8, contents, " \t\r\n");
-        return self.allocator.dupe(u8, trimmed);
-    }
-
-    fn findGitContext(self: *WorktreeOverlayComponent, cwd: []const u8) !?GitContext {
-        var current = try self.allocator.dupe(u8, cwd);
-        errdefer self.allocator.free(current);
-
-        while (true) {
-            const candidate = std.fs.path.join(self.allocator, &.{ current, ".git" }) catch |err| {
-                log.warn("failed to join .git path: {}", .{err});
-                break;
-            };
-            defer self.allocator.free(candidate);
-
-            if (std.fs.openDirAbsolute(candidate, .{})) |dir| {
-                var owned_dir = dir;
-                owned_dir.close();
-                const gitdir = try self.allocator.dupe(u8, candidate);
-                const commondir = try self.resolveCommonDir(gitdir);
-                self.allocator.free(current);
-                return GitContext{ .gitdir = gitdir, .commondir = commondir, .allocator = self.allocator };
-            } else |_| {
-                // .git file case
-                if (std.fs.openFileAbsolute(candidate, .{})) |file| {
-                    defer file.close();
-                    const gitdir_line = self.readTrimmedFile(candidate) catch |err| {
-                        log.warn("failed to read .git file: {}", .{err});
-                        break;
-                    };
-                    defer self.allocator.free(gitdir_line);
-                    if (!std.mem.startsWith(u8, gitdir_line, "gitdir:")) {
-                        break;
-                    }
-                    const path_part = std.mem.trim(u8, gitdir_line["gitdir:".len..], " \t");
-                    const base_dir = std.fs.path.dirname(candidate) orelse ".";
-                    const resolved = std.fs.path.resolve(self.allocator, &.{ base_dir, path_part }) catch |err| {
-                        log.warn("failed to resolve gitdir path: {}", .{err});
-                        break;
-                    };
-                    const commondir = try self.resolveCommonDir(resolved);
-                    self.allocator.free(current);
-                    return GitContext{ .gitdir = resolved, .commondir = commondir, .allocator = self.allocator };
-                } else |_| {}
-            }
-
-            // climb up
-            const parent = std.fs.path.dirname(current) orelse break;
-            const parent_copy = try self.allocator.dupe(u8, parent);
-            self.allocator.free(current);
-            current = parent_copy;
-        }
-
-        self.allocator.free(current);
-        return null;
-    }
-
-    fn resolveCommonDir(self: *WorktreeOverlayComponent, gitdir: []const u8) ![]const u8 {
-        const commondir_path = std.fs.path.join(self.allocator, &.{ gitdir, "commondir" }) catch {
-            return self.allocator.dupe(u8, gitdir);
-        };
-        defer self.allocator.free(commondir_path);
-
-        const commondir_rel = self.readTrimmedFile(commondir_path) catch {
-            return self.allocator.dupe(u8, gitdir);
-        };
-        defer self.allocator.free(commondir_rel);
-
-        if (commondir_rel.len == 0) {
-            return self.allocator.dupe(u8, gitdir);
-        }
-
-        if (std.fs.path.isAbsolute(commondir_rel)) {
-            return self.allocator.dupe(u8, commondir_rel);
-        }
-
-        return std.fs.path.resolve(self.allocator, &.{ gitdir, commondir_rel });
     }
 
     fn appendWorktree(self: *WorktreeOverlayComponent, abs_path: []const u8) bool {

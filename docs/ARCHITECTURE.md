@@ -565,6 +565,23 @@ which maps only `permission_prompt` / `agent_needs_input` / `elicitation_dialog`
 payloads to `awaiting_approval` and ignores the rest (`idle_prompt`,
 `auth_success`, ...), so an idle session is never flagged as needing the user.
 
+### Repo Colour Path
+
+```
+SessionState cwd changes -> git_dir.repoKey (hash of the repo's common .git dir,
+    |                       the same for its subfolders and worktrees)
+    v
+Window render, each frame -> App.repo_colors.colorOf (render/repo_colors.zig):
+    |                       a colour when another visible terminal in the window
+    |                       has the same key -> SessionViewState.repo_line
+    v
+renderSessionOverlays draws a 1 pt line in the tile's padding, inside the state border
+```
+
+The four colours are kept per repo for the process's lifetime (not persisted) and
+shared by all windows; a colour moves to another repo only when all are taken and
+its repo has not been drawn for 5 s. `git_dir.zig` also serves the worktree picker.
+
 ### External MCP Spawn / Close Path
 
 ```

@@ -55,6 +55,7 @@ const tmux = @import("../tmux.zig");
 const host_mod = @import("../os/host.zig");
 const shell = @import("../shell.zig");
 const voice_switch = @import("../voice_switch.zig");
+const RepoColors = @import("../render/repo_colors.zig").RepoColors;
 
 const log = std.log.scoped(.runtime);
 extern "c" fn tcgetpgrp(fd: posix.fd_t) posix.pid_t;
@@ -1320,6 +1321,8 @@ const App = struct {
     /// The terminal (`SessionState.id`) the last quick entry went to: the
     /// next one's too, while its agent runs. In memory only.
     quick_last: ?usize = null,
+    /// Shared by all windows, so a repo is one colour everywhere.
+    repo_colors: RepoColors = .{},
     /// The name the quick entry panel offers for a new agent. A Claude started
     /// ahead of the text (`QuickEntry.reused` false) runs under it.
     quick_new_name: [quick_panel.agent_name_max + 8]u8 = undefined,
@@ -5157,6 +5160,9 @@ const Window = struct {
             }
             if (self.relaunch_trace_frames > 0) {
                 log.info("frame trace before render", .{});
+            }
+            for (self.session_interaction_component.viewSlice(), 0..) |*view, i| {
+                view.repo_line = app.repo_colors.colorOf(sessions, i, &app.theme, now);
             }
             renderer_mod.render(
                 self.pw.renderer,

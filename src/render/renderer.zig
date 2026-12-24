@@ -809,6 +809,16 @@ fn renderSessionOverlays(
         }
     }
 
+    if (is_grid_view) {
+        if (view.repo_line) |color| {
+            // In the tile's padding, a point clear of the state border(s).
+            const borders: c_int = if (has_attention and is_focused and frame_window_focused) 2 else 1;
+            const inset = border_thickness * borders + dpi.scale(1, ui_scale);
+            const line_rect = Rect{ .x = rect.x + inset, .y = rect.y + inset, .w = rect.w - inset * 2, .h = rect.h - inset * 2 };
+            primitives.drawThickBorder(renderer, line_rect, dpi.scale(1, ui_scale), @max(0, border_radius - inset), color);
+        }
+    }
+
     renderTerminalScrollbar(renderer, session, view, rect, theme, ui_scale);
 }
 

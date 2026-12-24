@@ -1,3 +1,4 @@
+const c = @import("../c.zig");
 const app_state = @import("../app/app_state.zig");
 const ghostty_vt = @import("ghostty-vt");
 const scrollbar = @import("components/scrollbar.zig");
@@ -16,6 +17,9 @@ pub const SessionViewState = struct {
     /// Refreshed by runtime's hosting poll while the hidden switcher is open.
     hosting: bool = false,
     attention: bool = false,
+    /// The thin line inside the grid tile's border, when another tile is in the
+    /// same repo. Set every frame before rendering (`render/repo_colors.zig`).
+    repo_line: ?c.SDL_Color = null,
     is_viewing_scrollback: bool = false,
     scroll_velocity: f32 = 0.0,
     scroll_remainder: f32 = 0.0,
