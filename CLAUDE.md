@@ -253,3 +253,13 @@ The `<= len` pattern is only correct when `pos` represents a position *after* pr
 ## Done? Share
 - Provide a concise summary of edits, test/build outcomes, and documentation updates.
 - Suggest logical next steps only when they add value.
+
+## Shared guidance
+
+Shared parts from `~/.claude/parts/`, kept in one place for every repo that uses them:
+
+@~/.claude/parts/building-the-product.md
+@~/.claude/parts/no-dead-ends.md
+@~/.claude/parts/mac-apps.md
+@~/.claude/parts/running-on-its-own.md
+@~/.claude/parts/other-peoples-programs.md
