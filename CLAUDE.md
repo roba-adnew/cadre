@@ -259,7 +259,7 @@ The `<= len` pattern is only correct when `pos` represents a position *after* pr
 Shared parts from `~/.claude/parts/`, kept in one place for every repo that uses them:
 
 @~/.claude/parts/building-the-product.md
-@~/.claude/parts/no-dead-ends.md
+@~/.claude/parts/build-trust.md
 @~/.claude/parts/mac-apps.md
 @~/.claude/parts/running-on-its-own.md
 @~/.claude/parts/other-peoples-programs.md
