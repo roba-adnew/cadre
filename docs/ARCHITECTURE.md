@@ -577,8 +577,8 @@ Window render, each frame -> App.repo_colors.colorOf (render/repo_colors.zig):
     |                       joinOf: which neighbours share it -> repo_join
     |                       (settled grid only, none while tiles move)
     v
-renderSessionOverlays draws a 1 pt line in the tile's padding, inside the state
-    border; a joined tile draws only its part of the group's outline
+renderSessionOverlays draws a 2 pt line along the tile's edge, a 4 pt gap
+    around the 2 pt state border (which stays in its inner place on tiles without a repo line); a joined tile draws only its part of the group's outline
     (repo_colors.outline), out to its own edge where the neighbour's part goes on
 ```
 

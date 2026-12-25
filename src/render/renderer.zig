@@ -26,7 +26,12 @@ const Rect = geom.Rect;
 const AnimationState = app_state.AnimationState;
 const GridLayout = grid_layout.GridLayout;
 
-const attention_thickness: c_int = 3;
+/// A grid tile's edge, from the outside in: the repo line's band (left empty on
+/// tiles without one), a gap, then the state border (selection, focus,
+/// attention, Cadre in the background). All of it fits in `terminal_padding`.
+const repo_line_thickness: c_int = 2;
+const state_border_inset: c_int = repo_line_thickness + 4;
+const attention_thickness: c_int = 2;
 
 /// Set once per frame at the top of render(); read by the overlay helpers so the
 /// selected pane's solid border is dropped when Cadre is in the background (every
@@ -34,7 +39,7 @@ const attention_thickness: c_int = 3;
 /// persisted UI state.
 var frame_window_focused: bool = true;
 pub const terminal_padding: c_int = 8;
-pub const grid_border_thickness: c_int = attention_thickness;
+pub const grid_border_thickness: c_int = state_border_inset + attention_thickness;
 const faint_factor: f32 = 0.6;
 const cursor_color = c.SDL_Color{ .r = 215, .g = 186, .b = 125, .a = 255 };
 /// Bright yellow (Claude Code's "auto mode" color) so the backgrounded-selection
@@ -306,9 +311,9 @@ pub fn render(
         switch (anim_state.mode) {
             .Grid, .GridResizing => for (sessions[0..grid_slots_to_render], 0..) |session, i| {
                 if (!session.isVisible()) continue;
-                drawInactiveBorder(renderer, lines.tileRect(i), color, ui_scale);
+                drawInactiveBorder(renderer, lines.tileRect(i), dpi.scale(state_border_inset, ui_scale), color, ui_scale);
             },
-            else => drawInactiveBorder(renderer, .{ .x = 0, .y = 0, .w = window_width, .h = window_height }, color, ui_scale),
+            else => drawInactiveBorder(renderer, .{ .x = 0, .y = 0, .w = window_width, .h = window_height }, 0, color, ui_scale),
         }
     }
 }
@@ -363,7 +368,12 @@ fn liftPromptRows(renderer: *c.SDL_Renderer, tex: *c.SDL_Texture, rect: Rect, li
     }
 }
 
-fn drawInactiveBorder(renderer: *c.SDL_Renderer, rect: Rect, color: c.SDL_Color, ui_scale: f32) void {
+fn insetRect(rect: Rect, by: c_int) Rect {
+    return .{ .x = rect.x + by, .y = rect.y + by, .w = rect.w - by * 2, .h = rect.h - by * 2 };
+}
+
+/// The wash covers all of `rect`; the border sits `inset` inside it.
+fn drawInactiveBorder(renderer: *c.SDL_Renderer, rect: Rect, inset: c_int, color: c.SDL_Color, ui_scale: f32) void {
     // Yellow wash over the pane: 1/4 of the border's alpha (~20% at the default 204).
     _ = c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND);
     _ = c.SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, color.a / 4);
@@ -373,9 +383,7 @@ fn drawInactiveBorder(renderer: *c.SDL_Renderer, rect: Rect, color: c.SDL_Color,
         .w = @floatFromInt(rect.w),
         .h = @floatFromInt(rect.h),
     });
-    // 80% of attention_thickness; float math so the 20% cut survives rounding at 2x.
-    const thickness: c_int = @max(1, @as(c_int, @intFromFloat(@round(@as(f32, attention_thickness) * 0.8 * ui_scale))));
-    primitives.drawThickBorder(renderer, rect, thickness, 0, color);
+    primitives.drawThickBorder(renderer, insetRect(rect, inset), dpi.scale(attention_thickness, ui_scale), 0, color);
 }
 
 fn renderSession(
@@ -744,16 +752,18 @@ fn renderSessionOverlays(
     const has_attention = is_grid_view and view.attention;
     const border_thickness: c_int = dpi.scale(attention_thickness, ui_scale);
 
-    if (apply_effects) {
-        applyTvOverlay(renderer, rect, is_focused, theme);
-    }
-
     const border_radius = dpi.scale(6, ui_scale);
+    // Drawn in grid view only, a gap inside the repo line's band.
+    const state_rect = insetRect(rect, dpi.scale(state_border_inset, ui_scale));
+
+    if (apply_effects) {
+        applyTvOverlay(renderer, state_rect, is_focused, theme);
+    }
 
     if (is_grid_view) {
         if (!is_focused) {
             const base_border = theme.selection;
-            primitives.drawThickBorder(renderer, rect, border_thickness, border_radius, base_border);
+            primitives.drawThickBorder(renderer, state_rect, border_thickness, border_radius, base_border);
         }
 
         if (is_focused and frame_window_focused) {
@@ -761,12 +771,9 @@ fn renderSessionOverlays(
             // the app is backgrounded, render() draws a solid yellow border here
             // instead, so this solid one is suppressed to avoid doubling up.
             const focus_accent = theme.accent;
-            const inset: c_int = if (has_attention) border_thickness else 0;
-            var focus_rect = rect;
-            focus_rect.x += inset;
-            focus_rect.y += inset;
-            focus_rect.w -= inset * 2;
-            focus_rect.h -= inset * 2;
+            // With an attention border too, this one goes around it, in the gap: inside is text.
+            const inset: c_int = if (has_attention) -border_thickness else 0;
+            const focus_rect = insetRect(state_rect, inset);
             if (focus_rect.w > 0 and focus_rect.h > 0) {
                 primitives.drawThickBorder(renderer, focus_rect, border_thickness, border_radius, focus_accent);
             }
@@ -794,7 +801,7 @@ fn renderSessionOverlays(
             },
             else => c.SDL_Color{ .r = yellow.r, .g = yellow.g, .b = yellow.b, .a = 230 },
         };
-        primitives.drawThickBorder(renderer, rect, border_thickness, border_radius, color);
+        primitives.drawThickBorder(renderer, state_rect, border_thickness, border_radius, color);
 
         // "Needs you" (awaiting_approval) keeps a translucent fill overlay on top
         // of its pulsing border so it really stands out; "done" is border-only.
@@ -812,26 +819,15 @@ fn renderSessionOverlays(
 
     if (is_grid_view) {
         if (view.repo_line) |color| {
-            const joined = view.repo_join.any();
-            // In the tile's padding, a point clear of the state border(s). A joined
-            // tile keeps to one border so its line meets the neighbour's.
-            const borders: c_int = if (!joined and has_attention and is_focused and frame_window_focused) 2 else 1;
-            const inset = border_thickness * borders + dpi.scale(1, ui_scale);
-            const thick = dpi.scale(1, ui_scale);
-            if (joined) {
-                var buf: [12]Rect = undefined;
-                _ = c.SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, color.a);
-                for (repo_colors.outline(rect, inset, thick, view.repo_join, &buf)) |part| {
-                    _ = c.SDL_RenderFillRect(renderer, &c.SDL_FRect{
-                        .x = @floatFromInt(part.x),
-                        .y = @floatFromInt(part.y),
-                        .w = @floatFromInt(part.w),
-                        .h = @floatFromInt(part.h),
-                    });
-                }
-            } else {
-                const line_rect = Rect{ .x = rect.x + inset, .y = rect.y + inset, .w = rect.w - inset * 2, .h = rect.h - inset * 2 };
-                primitives.drawThickBorder(renderer, line_rect, thick, @max(0, border_radius - inset), color);
+            var buf: [8]Rect = undefined;
+            _ = c.SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, color.a);
+            for (repo_colors.outline(rect, dpi.scale(repo_line_thickness, ui_scale), view.repo_join, &buf)) |part| {
+                _ = c.SDL_RenderFillRect(renderer, &c.SDL_FRect{
+                    .x = @floatFromInt(part.x),
+                    .y = @floatFromInt(part.y),
+                    .w = @floatFromInt(part.w),
+                    .h = @floatFromInt(part.h),
+                });
             }
         }
     }

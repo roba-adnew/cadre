@@ -18,7 +18,7 @@ pub const SessionViewState = struct {
     /// Refreshed by runtime's hosting poll while the hidden switcher is open.
     hosting: bool = false,
     attention: bool = false,
-    /// The thin line inside the grid tile's border, when another tile is in the
+    /// The line along the grid tile's edge, when another tile is in the
     /// same repo. Set every frame before rendering (`render/repo_colors.zig`).
     repo_line: ?c.SDL_Color = null,
     /// The neighbouring tiles that line is shared with, set along with it.

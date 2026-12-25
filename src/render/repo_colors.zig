@@ -1,4 +1,4 @@
-//! Which colour each repository's thin tile line has in the grid. Only repos
+//! Which colour each repository's tile line has in the grid. Only repos
 //! with two or more visible terminals in a window get one.
 const std = @import("std");
 const c = @import("../c.zig");
@@ -77,10 +77,6 @@ pub const Join = struct {
     up_right: bool = false,
     down_left: bool = false,
     down_right: bool = false,
-
-    pub fn any(self: Join) bool {
-        return self.up or self.down or self.left or self.right;
-    }
 };
 
 pub fn joinOf(sessions: anytype, i: usize, cols: usize) Join {
@@ -106,45 +102,27 @@ fn sameRepoAt(sessions: anytype, i: usize, cols: usize, down: isize, right: isiz
     return j < sessions.len and sessions[j].isVisible() and sessions[j].repo_key == repo;
 }
 
-/// One tile's part of its group's outline, `inset` inside the tile and
-/// `thick` wide. A line runs out to the tile's edge on a joined side, where the
-/// neighbour's part takes it up, so nothing is drawn outside the tile.
-pub fn outline(tile: Rect, inset: c_int, thick: c_int, join: Join, buf: *[12]Rect) []const Rect {
-    const near = inset + thick;
-    const l: c_int = if (join.left) 0 else inset;
-    const t: c_int = if (join.up) 0 else inset;
-    const r = tile.w - @as(c_int, if (join.right) 0 else inset);
-    const b = tile.h - @as(c_int, if (join.down) 0 else inset);
-    const far_x = tile.w - near;
-    const far_y = tile.h - near;
-
+/// One tile's part of its group's outline, `thick` wide along the tile's edge.
+/// Nothing is drawn outside the tile: the neighbours' parts meet it at the edge.
+pub fn outline(tile: Rect, thick: c_int, join: Join, buf: *[8]Rect) []const Rect {
+    const right = tile.x + tile.w - thick;
+    const bottom = tile.y + tile.h - thick;
+    const parts = [8]struct { bool, Rect }{
+        .{ !join.up, .{ .x = tile.x, .y = tile.y, .w = tile.w, .h = thick } },
+        .{ !join.down, .{ .x = tile.x, .y = bottom, .w = tile.w, .h = thick } },
+        .{ !join.left, .{ .x = tile.x, .y = tile.y, .w = thick, .h = tile.h } },
+        .{ !join.right, .{ .x = right, .y = tile.y, .w = thick, .h = tile.h } },
+        // The group's inner corners: joined on both sides, another repo between them.
+        .{ join.up and join.left and !join.up_left, .{ .x = tile.x, .y = tile.y, .w = thick, .h = thick } },
+        .{ join.up and join.right and !join.up_right, .{ .x = right, .y = tile.y, .w = thick, .h = thick } },
+        .{ join.down and join.left and !join.down_left, .{ .x = tile.x, .y = bottom, .w = thick, .h = thick } },
+        .{ join.down and join.right and !join.down_right, .{ .x = right, .y = bottom, .w = thick, .h = thick } },
+    };
     var n: usize = 0;
-    const add = struct {
-        fn f(out: *[12]Rect, count: *usize, origin: Rect, x: c_int, y: c_int, w: c_int, h: c_int) void {
-            out[count.*] = .{ .x = origin.x + x, .y = origin.y + y, .w = w, .h = h };
-            count.* += 1;
-        }
-    }.f;
-    if (!join.up) add(buf, &n, tile, l, inset, r - l, thick);
-    if (!join.down) add(buf, &n, tile, l, far_y, r - l, thick);
-    if (!join.left) add(buf, &n, tile, inset, t, thick, b - t);
-    if (!join.right) add(buf, &n, tile, far_x, t, thick, b - t);
-    // The group's inner corners: joined on both sides, another repo between them.
-    if (join.up and join.left and !join.up_left) {
-        add(buf, &n, tile, inset, 0, thick, near);
-        add(buf, &n, tile, 0, inset, near, thick);
-    }
-    if (join.up and join.right and !join.up_right) {
-        add(buf, &n, tile, far_x, 0, thick, near);
-        add(buf, &n, tile, far_x, inset, near, thick);
-    }
-    if (join.down and join.left and !join.down_left) {
-        add(buf, &n, tile, inset, far_y, thick, near);
-        add(buf, &n, tile, 0, far_y, near, thick);
-    }
-    if (join.down and join.right and !join.down_right) {
-        add(buf, &n, tile, far_x, far_y, thick, near);
-        add(buf, &n, tile, far_x, far_y, near, thick);
+    for (parts) |part| {
+        if (!part[0]) continue;
+        buf[n] = part[1];
+        n += 1;
     }
     return buf[0..n];
 }
@@ -190,18 +168,16 @@ test "a repo keeps its colour until a new repo needs it" {
     try std.testing.expectEqual(@as(usize, 1), rc.slotFor(14, 9000));
 }
 
-/// Draws a grid of 6x6 tiles (a letter per repo) and compares it to a picture.
+/// Draws a grid of 4x4 tiles, repo `a` only, and compares it to a picture.
 fn expectOutlines(comptime repos: []const u8, comptime cols: usize, picture: []const []const u8) !void {
     var sessions: [repos.len]TestSession = undefined;
     for (repos, &sessions) |repo, *s| s.* = .{ .repo_key = repo };
-    const width = cols * 6;
-    var canvas: [repos.len / cols * 6][width]u8 = @splat(@splat('.'));
+    var canvas: [repos.len / cols * 4][cols * 4]u8 = @splat(@splat('.'));
     for (0..repos.len) |i| {
-        const tile = Rect{ .x = @intCast(i % cols * 6), .y = @intCast(i / cols * 6), .w = 6, .h = 6 };
-        const join = joinOf(&sessions, i, cols);
-        if (!join.any()) continue;
-        var buf: [12]Rect = undefined;
-        for (outline(tile, 1, 1, join, &buf)) |r| {
+        if (repos[i] != 'a') continue;
+        const tile = Rect{ .x = @intCast(i % cols * 4), .y = @intCast(i / cols * 4), .w = 4, .h = 4 };
+        var buf: [8]Rect = undefined;
+        for (outline(tile, 1, joinOf(&sessions, i, cols), &buf)) |r| {
             for (0..@intCast(r.h)) |dy| {
                 for (0..@intCast(r.w)) |dx| {
                     canvas[@as(usize, @intCast(r.y)) + dy][@as(usize, @intCast(r.x)) + dx] = '#';
@@ -215,34 +191,42 @@ fn expectOutlines(comptime repos: []const u8, comptime cols: usize, picture: []c
 test "touching tiles of a repo are outlined as one, inner corner included" {
     // An L, open at each of its four turns.
     try expectOutlines("abaa", 2, &.{
-        "............", ".####.......", ".#..#.......", ".#..#.......", ".#..#.......", ".#..#.......",
-        ".#..#.......", ".#..#######.", ".#........#.", ".#........#.", ".##########.", "............",
+        "####....", "#..#....", "#..#....", "#..#....",
+        "#..#####", "#......#", "#......#", "########",
     });
     try expectOutlines("baaa", 2, &.{
-        "............", ".......####.", ".......#..#.", ".......#..#.", ".......#..#.", ".......#..#.",
-        ".......#..#.", ".#######..#.", ".#........#.", ".#........#.", ".##########.", "............",
+        "....####", "....#..#", "....#..#", "....#..#",
+        "#####..#", "#......#", "#......#", "########",
     });
     try expectOutlines("aaab", 2, &.{
-        "............", ".##########.", ".#........#.", ".#........#.", ".#..#######.", ".#..#.......",
-        ".#..#.......", ".#..#.......", ".#..#.......", ".#..#.......", ".####.......", "............",
+        "########", "#......#", "#......#", "#..#####",
+        "#..#....", "#..#....", "#..#....", "####....",
     });
     try expectOutlines("aaba", 2, &.{
-        "............", ".##########.", ".#........#.", ".#........#.", ".#######..#.", ".......#..#.",
-        ".......#..#.", ".......#..#.", ".......#..#.", ".......#..#.", ".......####.", "............",
+        "########", "#......#", "#......#", "#####..#",
+        "....#..#", "....#..#", "....#..#", "....####",
     });
-    // A block has nothing at its centre.
+    // A block has nothing at its centre; tiles meeting at a corner keep a line each.
     try expectOutlines("aaaa", 2, &.{
-        "............", ".##########.", ".#........#.", ".#........#.", ".#........#.", ".#........#.",
-        ".#........#.", ".#........#.", ".#........#.", ".#........#.", ".##########.", "............",
+        "########", "#......#", "#......#", "#......#",
+        "#......#", "#......#", "#......#", "########",
     });
+    try expectOutlines("abba", 2, &.{
+        "####....", "#..#....", "#..#....", "####....",
+        "....####", "....#..#", "....#..#", "....####",
+    });
+}
+
+fn touches(join: Join) bool {
+    return join.up or join.down or join.left or join.right;
 }
 
 test "tiles that meet at a corner, or across a row's end, don't join" {
     const diagonal = [_]TestSession{ .{ .repo_key = 1 }, .{ .repo_key = 2 }, .{ .repo_key = 3 }, .{ .repo_key = 1 } };
-    try std.testing.expect(!joinOf(&diagonal, 0, 2).any());
-    try std.testing.expect(!joinOf(&diagonal, 3, 2).any());
+    try std.testing.expect(!touches(joinOf(&diagonal, 0, 2)));
+    try std.testing.expect(!touches(joinOf(&diagonal, 3, 2)));
     const wrapped = [_]TestSession{ .{ .repo_key = 2 }, .{ .repo_key = 1 }, .{ .repo_key = 1 }, .{ .repo_key = 3 } };
-    try std.testing.expect(!joinOf(&wrapped, 1, 2).any());
+    try std.testing.expect(!touches(joinOf(&wrapped, 1, 2)));
     const hidden = [_]TestSession{ .{ .repo_key = 1 }, .{ .repo_key = 1, .visible = false } };
-    try std.testing.expect(!joinOf(&hidden, 0, 2).any());
+    try std.testing.expect(!touches(joinOf(&hidden, 0, 2)));
 }
