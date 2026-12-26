@@ -7,7 +7,7 @@ const GridLines = grid_layout.GridLines;
 const Rect = @import("../geom.zig").Rect;
 const ghostty_vt = @import("ghostty-vt");
 const pty_mod = @import("../pty.zig");
-const renderer_mod = @import("../render/renderer.zig");
+const pane_frame = @import("../render/pane_frame.zig");
 const dpi = @import("../dpi.zig");
 const session_state = @import("../session/state.zig");
 const shell_mod = @import("../shell.zig");
@@ -101,31 +101,14 @@ pub fn calculateHoveredSession(
     };
 }
 
-pub fn calculateTerminalSize(font: *const font_mod.Font, window_width: c_int, window_height: c_int, grid_font_scale: f32, ui_scale: f32) TerminalSize {
-    const padding = dpi.scale(renderer_mod.terminal_padding, ui_scale) * 2;
-    const usable_w = @max(0, window_width - padding);
-    const usable_h = @max(0, window_height - padding);
-    const scaled_cell_w = @max(1, @as(c_int, @intFromFloat(@as(f32, @floatFromInt(font.cell_width)) * grid_font_scale)));
-    const scaled_cell_h = @max(1, @as(c_int, @intFromFloat(@as(f32, @floatFromInt(font.cell_height)) * grid_font_scale)));
-    const cols = @max(1, @divFloor(usable_w, scaled_cell_w));
-    const rows = @max(1, @divFloor(usable_h, scaled_cell_h));
-    return .{
-        .cols = @intCast(cols),
-        .rows = @intCast(rows),
-        .width_px = @intCast(cols * scaled_cell_w),
-        .height_px = @intCast(rows * scaled_cell_h),
-    };
-}
-
-/// Terminal cell-grid that fits `window_width × window_height` for an EXPLICIT
-/// cell size in px. Mirrors the renderer's fit math (drawable = area − padding,
-/// then floor-divide by the cell) so the PTY is sized to the exact cols/rows the
-/// renderer draws — no clipped status line, no empty gap. Used for grid tiles,
-/// where the cell is the grid font's native cell (rendered at scale 1.0).
-fn terminalSizeForCell(window_width: c_int, window_height: c_int, cell_w: c_int, cell_h: c_int, ui_scale: f32) TerminalSize {
-    const padding = dpi.scale(renderer_mod.terminal_padding, ui_scale) * 2;
-    const usable_w = @max(0, window_width - padding);
-    const usable_h = @max(0, window_height - padding);
+/// Terminal cell-grid that fits a pane `pane_w × pane_h` in cells of the given
+/// size, less `docked_px` at its bottom (the docked composer). Laid out as the
+/// renderer draws it (`pane_frame`), so the PTY has the exact cols/rows drawn —
+/// no clipped status line, no empty gap.
+fn terminalSizeForCell(pane_w: c_int, pane_h: c_int, cell_w: c_int, cell_h: c_int, docked_px: c_int, ui_scale: f32) TerminalSize {
+    const content = pane_frame.contentOf(.{ .x = 0, .y = 0, .w = pane_w, .h = pane_h }, cell_h, ui_scale) orelse Rect{ .x = 0, .y = 0, .w = 0, .h = 0 };
+    const usable_w = content.w;
+    const usable_h = @max(0, content.h - docked_px);
     const cw = @max(1, cell_w);
     const ch = @max(1, cell_h);
     const cols = @max(1, @divFloor(usable_w, cw));
@@ -158,14 +141,13 @@ pub const Sizes = struct {
             .w = @divFloor(l.xs[l.cols], @as(c_int, @intCast(l.cols))),
             .h = @divFloor(l.ys[l.rows], @as(c_int, @intCast(l.rows))),
         };
-        return terminalSizeForCell(tile.w, tile.h, self.grid_cell_w, self.grid_cell_h, self.ui_scale);
+        return terminalSizeForCell(tile.w, tile.h, self.grid_cell_w, self.grid_cell_h, 0, self.ui_scale);
     }
 };
 
 /// `lines` are the grid's (they must NOT vary across view modes: unfocused
-/// sessions stay at grid size permanently). `full_window_height` is the raw
-/// render height less the docked composer (the focused session uses the whole
-/// window when at full size).
+/// sessions stay at grid size permanently). The focused session uses the whole
+/// window when at full size, less the docked composer's `docked_px`.
 ///
 /// `grid_cell_w`/`grid_cell_h` are the grid font's native cell size in px — the
 /// SAME cell the renderer draws grid tiles with (at scale 1.0). Sizing the PTY
@@ -176,13 +158,14 @@ pub fn calculateTerminalSizes(
     font: *const font_mod.Font,
     lines: GridLines,
     window_width: c_int,
-    full_window_height: c_int,
+    window_height: c_int,
+    docked_px: c_int,
     grid_cell_w: c_int,
     grid_cell_h: c_int,
     ui_scale: f32,
 ) Sizes {
     return .{
-        .full = calculateTerminalSize(font, window_width, full_window_height, 1.0, ui_scale),
+        .full = terminalSizeForCell(window_width, window_height, font.cell_width, font.cell_height, docked_px, ui_scale),
         .lines = lines,
         .grid_cell_w = grid_cell_w,
         .grid_cell_h = grid_cell_h,
@@ -328,8 +311,8 @@ test "calculateTerminalSizes returns smaller grid than full and shrinks grid fur
 
     // grid cell == base cell, then a larger grid cell (fewer cols fit per tile).
     const two = GridLines.equal(2, 1, 1200, 800);
-    const normal = calculateTerminalSizes(&font, two, 1200, 800, 10, 20, 1.0);
-    const bigger_cell = calculateTerminalSizes(&font, two, 1200, 800, 20, 40, 1.0);
+    const normal = calculateTerminalSizes(&font, two, 1200, 800, 0, 10, 20, 1.0);
+    const bigger_cell = calculateTerminalSizes(&font, two, 1200, 800, 0, 20, 40, 1.0);
 
     try std.testing.expect(normal.grid(0).cols < normal.full.cols);
     try std.testing.expect(bigger_cell.grid(0).cols < normal.grid(0).cols);
@@ -337,18 +320,17 @@ test "calculateTerminalSizes returns smaller grid than full and shrinks grid fur
     try std.testing.expectEqual(normal.full, bigger_cell.full);
 }
 
-test "calculateTerminalSizes grid dims stay stable when only full height changes" {
+test "calculateTerminalSizes grid dims stay stable when the composer docks" {
     var font: font_mod.Font = undefined;
     font.cell_width = 10;
     font.cell_height = 20;
 
-    // grid_window_height held constant; full_window_height varies (the typical
-    // case across view-mode toggles where the CWD-bar reservation only changes
-    // when the actual grid layout changes).
     const two = GridLines.equal(2, 1, 1200, 700);
-    const a = calculateTerminalSizes(&font, two, 1200, 800, 10, 20, 1.0);
-    const b = calculateTerminalSizes(&font, two, 1200, 750, 10, 20, 1.0);
+    const a = calculateTerminalSizes(&font, two, 1200, 800, 0, 10, 20, 1.0);
+    const b = calculateTerminalSizes(&font, two, 1200, 800, 50, 10, 20, 1.0);
     try std.testing.expectEqual(a.grid(0), b.grid(0));
+    // The docked composer takes whole rows off the full view only.
+    try std.testing.expect(b.full.rows == a.full.rows - 2 or b.full.rows == a.full.rows - 3);
 }
 
 test "each grid tile's terminal is sized from its own tile, parked ones from an even tile" {
@@ -358,18 +340,19 @@ test "each grid tile's terminal is sized from its own tile, parked ones from an 
     var splits = grid_layout.Splits.equal(2, 2);
     splits.col[0] = 0.25; // a narrow left column
     splits.row[0] = 0.75; // a tall top row
-    const sizes = calculateTerminalSizes(&font, GridLines.init(2, 2, 1200, 800, &splits), 1200, 800, 10, 20, 1.0);
-    const pad = renderer_mod.terminal_padding * 2;
+    const sizes = calculateTerminalSizes(&font, GridLines.init(2, 2, 1200, 800, &splits), 1200, 800, 0, 10, 20, 1.0);
+    const pad = pane_frame.side_pt * 2;
+    const bar = pane_frame.bar_min_pt + pane_frame.bottom_pt;
     try std.testing.expectEqual(@as(u16, @intCast(@divFloor(300 - pad, 10))), sizes.grid(0).cols);
     try std.testing.expectEqual(@as(u16, @intCast(@divFloor(900 - pad, 10))), sizes.grid(1).cols);
-    try std.testing.expectEqual(@as(u16, @intCast(@divFloor(600 - pad, 20))), sizes.grid(1).rows);
-    try std.testing.expectEqual(@as(u16, @intCast(@divFloor(200 - pad, 20))), sizes.grid(3).rows);
+    try std.testing.expectEqual(@as(u16, @intCast(@divFloor(600 - bar, 20))), sizes.grid(1).rows);
+    try std.testing.expectEqual(@as(u16, @intCast(@divFloor(200 - bar, 20))), sizes.grid(3).rows);
     // Off the grid: an even 600x400 tile whatever the lines.
     try std.testing.expectEqual(@as(u16, @intCast(@divFloor(600 - pad, 10))), sizes.grid(4).cols);
-    try std.testing.expectEqual(@as(u16, @intCast(@divFloor(400 - pad, 20))), sizes.grid(9).rows);
+    try std.testing.expectEqual(@as(u16, @intCast(@divFloor(400 - bar, 20))), sizes.grid(9).rows);
     // Even lines: every tile gets the old shared size.
-    const even = calculateTerminalSizes(&font, GridLines.equal(2, 2, 1200, 800), 1200, 800, 10, 20, 1.0);
-    for (0..6) |i| try std.testing.expectEqual(terminalSizeForCell(600, 400, 10, 20, 1.0), even.grid(i));
+    const even = calculateTerminalSizes(&font, GridLines.equal(2, 2, 1200, 800), 1200, 800, 0, 10, 20, 1.0);
+    for (0..6) |i| try std.testing.expectEqual(terminalSizeForCell(600, 400, 10, 20, 0, 1.0), even.grid(i));
 }
 
 test "FullSet.contains identifies primary and secondary indices" {

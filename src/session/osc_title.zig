@@ -35,6 +35,17 @@ pub fn claudeSessionName(raw: []const u8) ?[]const u8 {
     return name;
 }
 
+/// The agent's own part of a session name that also says where it runs, as the
+/// Claude phone app lists it ("dev · cadre/some-branch"): Cadre shows the place
+/// itself. A name with a " · " of its own keeps it unless one word follows.
+pub fn agentName(name: []const u8) []const u8 {
+    const sep = " \u{b7} ";
+    const at = std.mem.lastIndexOf(u8, name, sep) orelse return name;
+    const place = name[at + sep.len ..];
+    if (at == 0 or place.len == 0 or std.mem.indexOfScalar(u8, place, ' ') != null) return name;
+    return name[0..at];
+}
+
 /// True when `raw` has Claude Code's title shape, the "Claude Code" placeholder
 /// included. Live "Claude is running in this pane" signal: the shell retitles the
 /// pane when Claude exits.
@@ -70,6 +81,14 @@ test "claudeSessionName strips the status prefix and rejects non-Claude titles" 
     try std.testing.expectEqual(@as(?[]const u8, null), claudeSessionName("\u{2733} Claude Code")); // generic placeholder
     try std.testing.expectEqual(@as(?[]const u8, null), claudeSessionName("plain title")); // no glyph prefix
     try std.testing.expectEqual(@as(?[]const u8, null), claudeSessionName("")); // empty
+}
+
+test "agentName drops the place from a long session name" {
+    try std.testing.expectEqualStrings("dev", agentName("dev \u{b7} cadre"));
+    try std.testing.expectEqualStrings("dev", agentName("dev \u{b7} cadre/some-branch"));
+    try std.testing.expectEqualStrings("dev", agentName("dev"));
+    try std.testing.expectEqualStrings("Tides \u{b7} a short history", agentName("Tides \u{b7} a short history"));
+    try std.testing.expectEqualStrings(" \u{b7} cadre", agentName(" \u{b7} cadre"));
 }
 
 test "isClaudeTitle accepts Claude title shapes, placeholder included" {

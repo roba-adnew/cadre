@@ -145,9 +145,9 @@ pub const SessionState = struct {
     /// Subslice of cwd_path pointing to the basename. Always points within cwd_path's memory.
     /// When cwd_path is freed, this becomes invalid and must not be used.
     cwd_basename: ?[]const u8 = null,
-    /// The git repo cwd_path is in (`git_dir.repoKey`), null outside one.
-    /// ponytail: looked up when the cwd changes, so a `git init` shows after the next `cd`.
-    repo_key: ?u64 = null,
+    /// The git repo cwd_path is in, null outside one. Looked up again with
+    /// every cwd check, so a new branch shows without a `cd`.
+    place: ?git_dir.Place = null,
     cwd_last_check: i64 = 0,
     /// Set to true once updateCwd observes a non-root directory. Prevents the transient `/`
     /// that the shell briefly reports during startup from polluting recent_folders.
@@ -442,7 +442,7 @@ pub const SessionState = struct {
             allocator.free(path);
             self.cwd_path = null;
             self.cwd_basename = null;
-            self.repo_key = null;
+            self.setPlace(null);
         }
 
         if (self.process_watcher) |*watcher| {
@@ -858,6 +858,7 @@ pub const SessionState = struct {
         if (self.cwd_path) |old_path| {
             if (std.mem.eql(u8, old_path, new_path)) {
                 self.allocator.free(new_path);
+                self.setPlace(git_dir.placeOf(self.allocator, old_path));
                 return;
             }
             self.allocator.free(old_path);
@@ -868,7 +869,7 @@ pub const SessionState = struct {
         }
         self.cwd_path = new_path;
         self.cwd_basename = basenameForDisplay(new_path);
-        self.repo_key = git_dir.repoKey(self.allocator, new_path);
+        self.setPlace(git_dir.placeOf(self.allocator, new_path));
         self.markDirty();
     }
 
@@ -894,7 +895,19 @@ pub const SessionState = struct {
 
         self.cwd_path = try self.allocator.dupe(u8, path);
         self.cwd_basename = basenameForDisplay(self.cwd_path.?);
-        self.repo_key = git_dir.repoKey(self.allocator, path);
+        self.setPlace(git_dir.placeOf(self.allocator, path));
+        self.markDirty();
+    }
+
+    /// Takes ownership of `place`.
+    fn setPlace(self: *SessionState, place: ?git_dir.Place) void {
+        if (self.place) |old| {
+            if (place) |new| {
+                if (old.eql(new)) return new.deinit(self.allocator);
+            }
+            old.deinit(self.allocator);
+        } else if (place == null) return;
+        self.place = place;
         self.markDirty();
     }
 
@@ -1070,7 +1083,8 @@ pub const SessionState = struct {
 
     /// Store `name` as the agent's name (`title`), the one Cadre lists the
     /// terminal by.
-    pub fn setName(self: *SessionState, name: []const u8) !void {
+    pub fn setName(self: *SessionState, full_name: []const u8) !void {
+        const name = osc_title.agentName(full_name);
         if (self.title) |old| {
             if (std.mem.eql(u8, old, name)) return; // unchanged; avoid churn
         }

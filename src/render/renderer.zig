@@ -8,7 +8,9 @@ const geom = @import("../geom.zig");
 const easing = @import("../anim/easing.zig");
 const font_mod = @import("../font.zig");
 const FontVariant = font_mod.Variant;
-const repo_colors = @import("repo_colors.zig");
+const name_bar = @import("name_bar.zig");
+const pane_frame = @import("pane_frame.zig");
+const Head = pane_frame.Head;
 const session_state = @import("../session/state.zig");
 const view_state = @import("../ui/session_view_state.zig");
 const primitives = @import("../gfx/primitives.zig");
@@ -26,25 +28,28 @@ const Rect = geom.Rect;
 const AnimationState = app_state.AnimationState;
 const GridLayout = grid_layout.GridLayout;
 
-/// A grid tile's edge, from the outside in: the repo line's band (left empty on
-/// tiles without one), a gap, then the state border (selection, focus,
-/// attention, Cadre in the background). All of it fits in `terminal_padding`.
-const repo_line_thickness: c_int = 2;
-const state_border_inset: c_int = repo_line_thickness + 4;
-const attention_thickness: c_int = 2;
-
-/// Set once per frame at the top of render(); read by the overlay helpers so the
-/// selected pane's solid border is dropped when Cadre is in the background (every
-/// pane gets a solid yellow border instead). Frame-scoped render state, not
-/// persisted UI state.
+/// Set once per frame at the top of render(); read by the overlay helpers so no
+/// pane is drawn as the focused one while Cadre is in the background. Frame-scoped
+/// render state, not persisted UI state.
 var frame_window_focused: bool = true;
-pub const terminal_padding: c_int = 8;
-pub const grid_border_thickness: c_int = state_border_inset + attention_thickness;
+/// How much of the text shows while Cadre is in the background, and, while it
+/// is in front, on every tile but the focused one.
+const away_opacity: f32 = 0.6;
+const unfocused_opacity: f32 = 0.55;
+/// The name bars' tint, and a grey one's (a repo with one terminal showing).
+const bar_tint: f32 = 0.21;
+const bar_tint_grey: f32 = bar_tint * 0.6;
+/// The box at a bar's right end that says "done" or "needs you" by its colour.
+const status_box_pt: c_int = 44;
+const needs_you_tint: f32 = 0.12;
+const divider_opacity: f32 = 0.16;
+const away_line_pt: c_int = 3;
 const faint_factor: f32 = 0.6;
 const cursor_color = c.SDL_Color{ .r = 215, .g = 186, .b = 125, .a = 255 };
-/// Bright yellow (Claude Code's "auto mode" color) so the backgrounded-selection
-/// border stands out from the blue focus/accent borders.
-const inactive_border_rgb = c.SDL_Color{ .r = 249, .g = 217, .b = 73, .a = 255 };
+/// Bright yellow (Claude Code's "auto mode" color): the line around the window
+/// while Cadre is in the background. Darker on a light theme, to show at all.
+const away_line_dark = c.SDL_Color{ .r = 249, .g = 217, .b = 73, .a = 255 };
+const away_line_light = c.SDL_Color{ .r = 183, .g = 138, .b = 0, .a = 255 };
 const dark_fallback = c.SDL_Color{ .r = 0, .g = 0, .b = 0, .a = 255 };
 
 pub const RenderError = font_mod.Font.RenderGlyphError;
@@ -52,6 +57,7 @@ pub const RenderError = font_mod.Font.RenderGlyphError;
 pub const RenderCache = struct {
     allocator: std.mem.Allocator,
     entries: []Entry,
+    bar_fonts: name_bar.Fonts = .{},
 
     pub const CacheComposition = enum {
         content_only,
@@ -71,6 +77,13 @@ pub const RenderCache = struct {
         presented_epoch: u64 = 0,
         cache_composition: CacheComposition = .content_only,
         cache_render_mode: CacheRenderMode = .full,
+        label: name_bar.Label = .{},
+
+        pub fn deinit(self: *Entry) void {
+            if (self.texture) |tex| c.SDL_DestroyTexture(tex);
+            self.label.deinit();
+            self.* = .{};
+        }
     };
 
     pub fn init(allocator: std.mem.Allocator, session_count: usize) !RenderCache {
@@ -82,11 +95,8 @@ pub const RenderCache = struct {
     }
 
     pub fn deinit(self: *RenderCache) void {
-        for (self.entries) |cache_entry| {
-            if (cache_entry.texture) |tex| {
-                c.SDL_DestroyTexture(tex);
-            }
-        }
+        for (self.entries) |*cache_entry| cache_entry.deinit();
+        self.bar_fonts.deinit();
         self.allocator.free(self.entries);
         self.entries = &[_]Entry{};
     }
@@ -138,7 +148,16 @@ pub fn render(
     _ = c.SDL_SetRenderDrawColor(renderer, theme.background.r, theme.background.g, theme.background.b, 255);
     _ = c.SDL_RenderClear(renderer);
     std.debug.assert(sessions.len == views.len);
-    frame_window_focused = window_focused;
+    // 0 turns the background look off altogether.
+    frame_window_focused = window_focused or inactive_overlay_alpha == 0;
+    render_cache.bar_fonts.use(dpi.scale(name_bar.text_pt, ui_scale));
+    const bar_fonts = &render_cache.bar_fonts;
+    const full_head = pane_frame.headOf(window_height, font.cell_height, ui_scale);
+    const tileHead = struct {
+        fn f(l: *const grid_layout.GridLines, i: usize, tile_font: *const font_mod.Font, scale: f32) Head {
+            return pane_frame.headOf(l.tileRect(i).h, tile_font.cell_height, scale);
+        }
+    }.f;
 
     // Use the larger dimension for grid scale to ensure proper scaling
     // Multiply by grid_font_scale to allow proportionally larger font in grid view
@@ -174,7 +193,7 @@ pub fn render(
 
                     const entry = render_cache.entry(i);
                     const session_dims = sessionTermDims(session, term_cols, term_rows);
-                    try renderSessionCached(renderer, session, view, entry, cell_rect, grid_render_scale, i == anim_state.focused_session, true, true, currentWaveEffect(view, current_time), grid_font, session_dims.cols, session_dims.rows, current_time, true, theme, ui_scale);
+                    try renderSessionCached(renderer, bar_fonts, session, view, entry, cell_rect, tileHead(lines, i, grid_font, ui_scale), grid_render_scale, i == anim_state.focused_session, true, currentWaveEffect(view, current_time), grid_font, session_dims.cols, session_dims.rows, current_time, true, theme, ui_scale);
                     if (prompt_lift) |lift| {
                         // A waving tile is drawn in strips; the lift waits the wave out.
                         if (lift.session == i and !is_waving and grid_render_scale == 1.0) {
@@ -190,7 +209,7 @@ pub fn render(
             const entry = render_cache.entry(anim_state.focused_session);
             const focused_session = sessions[anim_state.focused_session];
             const focused_dims = sessionTermDims(focused_session, term_cols, term_rows);
-            try renderSessionCached(renderer, focused_session, &views[anim_state.focused_session], entry, full_rect, 1.0, true, false, true, null, font, focused_dims.cols, focused_dims.rows, current_time, false, theme, ui_scale);
+            try renderSessionCached(renderer, bar_fonts, focused_session, &views[anim_state.focused_session], entry, full_rect, full_head, 1.0, true, true, null, font, focused_dims.cols, focused_dims.rows, current_time, false, theme, ui_scale);
             if (prompt_lift) |lift| {
                 if (lift.session == anim_state.focused_session) {
                     if (entry.texture) |tex| liftPromptRows(renderer, tex, full_rect, lift, font, theme, ui_scale);
@@ -209,7 +228,7 @@ pub fn render(
             const prev_entry = render_cache.entry(anim_state.previous_session);
             const prev_session = sessions[anim_state.previous_session];
             const prev_dims = sessionTermDims(prev_session, term_cols, term_rows);
-            try renderSession(renderer, prev_session, &views[anim_state.previous_session], prev_entry, prev_rect, 1.0, false, false, font, prev_dims.cols, prev_dims.rows, current_time, false, theme, ui_scale);
+            try renderSession(renderer, bar_fonts, prev_session, &views[anim_state.previous_session], prev_entry, prev_rect, full_head, 1.0, false, font, prev_dims.cols, prev_dims.rows, current_time, false, theme, ui_scale);
 
             const new_offset = if (anim_state.mode == .PanningLeft)
                 window_width - offset
@@ -219,7 +238,7 @@ pub fn render(
             const new_entry = render_cache.entry(anim_state.focused_session);
             const new_session = sessions[anim_state.focused_session];
             const new_dims = sessionTermDims(new_session, term_cols, term_rows);
-            try renderSession(renderer, new_session, &views[anim_state.focused_session], new_entry, new_rect, 1.0, true, false, font, new_dims.cols, new_dims.rows, current_time, false, theme, ui_scale);
+            try renderSession(renderer, bar_fonts, new_session, &views[anim_state.focused_session], new_entry, new_rect, full_head, 1.0, true, font, new_dims.cols, new_dims.rows, current_time, false, theme, ui_scale);
         },
         .PanningUp, .PanningDown => {
             const elapsed = current_time - anim_state.start_time;
@@ -233,7 +252,7 @@ pub fn render(
             const prev_entry = render_cache.entry(anim_state.previous_session);
             const prev_session = sessions[anim_state.previous_session];
             const prev_dims = sessionTermDims(prev_session, term_cols, term_rows);
-            try renderSession(renderer, prev_session, &views[anim_state.previous_session], prev_entry, prev_rect, 1.0, false, false, font, prev_dims.cols, prev_dims.rows, current_time, false, theme, ui_scale);
+            try renderSession(renderer, bar_fonts, prev_session, &views[anim_state.previous_session], prev_entry, prev_rect, full_head, 1.0, false, font, prev_dims.cols, prev_dims.rows, current_time, false, theme, ui_scale);
 
             const new_offset = if (anim_state.mode == .PanningUp)
                 window_height - offset
@@ -243,7 +262,7 @@ pub fn render(
             const new_entry = render_cache.entry(anim_state.focused_session);
             const new_session = sessions[anim_state.focused_session];
             const new_dims = sessionTermDims(new_session, term_cols, term_rows);
-            try renderSession(renderer, new_session, &views[anim_state.focused_session], new_entry, new_rect, 1.0, true, false, font, new_dims.cols, new_dims.rows, current_time, false, theme, ui_scale);
+            try renderSession(renderer, bar_fonts, new_session, &views[anim_state.focused_session], new_entry, new_rect, full_head, 1.0, true, font, new_dims.cols, new_dims.rows, current_time, false, theme, ui_scale);
         },
         .Expanding, .Collapsing => {
             const animating_rect = anim_state.getCurrentRect(current_time);
@@ -264,15 +283,16 @@ pub fn render(
 
                     const entry = render_cache.entry(i);
                     const session_dims = sessionTermDims(session, term_cols, term_rows);
-                    try renderSessionCached(renderer, session, &views[i], entry, cell_rect, grid_scale, false, true, true, currentWaveEffect(&views[i], current_time), font, session_dims.cols, session_dims.rows, current_time, true, theme, ui_scale);
+                    try renderSessionCached(renderer, bar_fonts, session, &views[i], entry, cell_rect, tileHead(lines, i, grid_font, ui_scale), grid_scale, false, true, currentWaveEffect(&views[i], current_time), font, session_dims.cols, session_dims.rows, current_time, true, theme, ui_scale);
                 }
             }
 
-            const apply_effects = anim_scale < 0.999;
+            const tile_head = tileHead(lines, anim_state.focused_session, grid_font, ui_scale);
+            const head = if (anim_state.mode == .Expanding) Head.mix(tile_head, full_head, eased) else Head.mix(full_head, tile_head, eased);
             const entry = render_cache.entry(anim_state.focused_session);
             const focused_session = sessions[anim_state.focused_session];
             const focused_dims = sessionTermDims(focused_session, term_cols, term_rows);
-            try renderSession(renderer, focused_session, &views[anim_state.focused_session], entry, animating_rect, anim_scale, true, apply_effects, font, focused_dims.cols, focused_dims.rows, current_time, true, theme, ui_scale);
+            try renderSession(renderer, bar_fonts, focused_session, &views[anim_state.focused_session], entry, animating_rect, head, anim_scale, true, font, focused_dims.cols, focused_dims.rows, current_time, true, theme, ui_scale);
         },
         .GridResizing => {
             // Render session contents first so borders draw on top.
@@ -285,7 +305,7 @@ pub fn render(
 
                 const entry = render_cache.entry(i);
                 const session_dims = sessionTermDims(session, term_cols, term_rows);
-                try renderSessionCached(renderer, session, &views[i], entry, cell_rect, grid_render_scale, i == anim_state.focused_session, true, false, currentWaveEffect(&views[i], current_time), grid_font, session_dims.cols, session_dims.rows, current_time, true, theme, ui_scale);
+                try renderSessionCached(renderer, bar_fonts, session, &views[i], entry, cell_rect, tileHead(lines, i, grid_font, ui_scale), grid_render_scale, i == anim_state.focused_session, false, currentWaveEffect(&views[i], current_time), grid_font, session_dims.cols, session_dims.rows, current_time, true, theme, ui_scale);
             }
 
             // Render borders and overlays on top of the animated content.
@@ -295,26 +315,19 @@ pub fn render(
                 // Mid-slide rect from GridLayout; a new session (no animation) is at its final place.
                 const cell_rect: Rect = if (grid) |g| g.getAnimatedRect(i, current_time) orelse lines.tileRect(i) else lines.tileRect(i);
 
-                renderSessionOverlays(renderer, session, &views[i], cell_rect, i == anim_state.focused_session, true, current_time, true, theme, ui_scale);
+                renderSessionOverlays(renderer, bar_fonts, session, &views[i], render_cache.entry(i), cell_rect, tileHead(lines, i, grid_font, ui_scale), i == anim_state.focused_session, current_time, true, theme, ui_scale);
             }
         },
     }
 
-    // App-focus indicator: when Cadre is NOT the frontmost app, outline every
-    // visible pane (the whole window in Full view) with a solid yellow border and a
-    // faint yellow tint.
-    // Drawn last so it sits on top of the selection/focus/attention borders, and
-    // fresh every frame so it tracks focus immediately. inactive_overlay_alpha
-    // gates it (0 = off) and sets the border's opacity.
-    if (!window_focused and inactive_overlay_alpha > 0) {
-        const color = c.SDL_Color{ .r = inactive_border_rgb.r, .g = inactive_border_rgb.g, .b = inactive_border_rgb.b, .a = inactive_overlay_alpha };
-        switch (anim_state.mode) {
-            .Grid, .GridResizing => for (sessions[0..grid_slots_to_render], 0..) |session, i| {
-                if (!session.isVisible()) continue;
-                drawInactiveBorder(renderer, lines.tileRect(i), dpi.scale(state_border_inset, ui_scale), color, ui_scale);
-            },
-            else => drawInactiveBorder(renderer, .{ .x = 0, .y = 0, .w = window_width, .h = window_height }, 0, color, ui_scale),
-        }
+    // App-focus indicator: a yellow line around the window when Cadre is not the
+    // frontmost app (the panes' text is faded then, see renderSessionOverlays).
+    // Drawn last and fresh every frame, so it tracks focus immediately;
+    // inactive_overlay_alpha is its opacity.
+    if (!frame_window_focused) {
+        var color = if (theme.isLight()) away_line_light else away_line_dark;
+        color.a = inactive_overlay_alpha;
+        primitives.drawThickBorder(renderer, .{ .x = 0, .y = 0, .w = window_width, .h = window_height }, dpi.scale(away_line_pt, ui_scale), 0, color);
     }
 }
 
@@ -327,16 +340,22 @@ pub fn render(
 /// ponytail: blanks with the theme's background, like the box; a program that
 /// set its own (OSC 11) shows a seam.
 fn liftPromptRows(renderer: *c.SDL_Renderer, tex: *c.SDL_Texture, rect: Rect, lift: ui_types.PromptLift, font: *const font_mod.Font, theme: *const colors.Theme, ui_scale: f32) void {
-    const padding = dpi.scale(terminal_padding, ui_scale);
     const cell_h = font.cell_height;
+    const local = Rect{ .x = 0, .y = 0, .w = rect.w, .h = rect.h };
+    const content = pane_frame.contentOf(local, cell_h, ui_scale) orelse return;
+    const left = content.x;
+    const top = content.y;
+    // A pane faded by the background look: the moved rows are drawn as faint.
+    if (!frame_window_focused) _ = c.SDL_SetTextureAlphaMod(tex, unitAlpha(textOpacity(true, false, false)));
+    defer _ = c.SDL_SetTextureAlphaMod(tex, 255);
     // The mark, and any image tokens the box starts right of.
     const gutter_w = (ui_types.prompt_gutter_cols + @as(c_int, lift.lead)) * font.cell_width;
-    const content_w = rect.w - padding * 2;
+    const content_w = content.w;
     const up = lift.px;
     // Texture-local tops of the rule's row and the input's first row.
-    const rule_y = padding + @as(c_int, lift.top_rule) * cell_h;
-    const first_y = padding + @as(c_int, lift.first) * cell_h;
-    if (content_w <= 0 or rule_y - up < 0) return;
+    const rule_y = top + @as(c_int, lift.top_rule) * cell_h;
+    const first_y = top + @as(c_int, lift.first) * cell_h;
+    if (rule_y - up < top) return;
 
     _ = c.SDL_SetRenderDrawColor(renderer, theme.background.r, theme.background.g, theme.background.b, 255);
     const fill = struct {
@@ -352,49 +371,55 @@ fn liftPromptRows(renderer: *c.SDL_Renderer, tex: *c.SDL_Texture, rect: Rect, li
         }
     }.f;
     // From the rule's new row down to the input's first row, then the old mark.
-    fill(renderer, rect.x + padding, rect.y + rule_y - up, content_w, first_y - (rule_y - up));
-    fill(renderer, rect.x + padding, rect.y + first_y, gutter_w, cell_h);
-    copyUp(renderer, tex, rect.x, rect.y, padding, rule_y, content_w, cell_h, up);
-    copyUp(renderer, tex, rect.x, rect.y, padding, first_y, gutter_w, cell_h, up);
+    fill(renderer, rect.x + left, rect.y + rule_y - up, content_w, first_y - (rule_y - up));
+    fill(renderer, rect.x + left, rect.y + first_y, gutter_w, cell_h);
+    copyUp(renderer, tex, rect.x, rect.y, left, rule_y, content_w, cell_h, up);
+    copyUp(renderer, tex, rect.x, rect.y, left, first_y, gutter_w, cell_h, up);
 
     // The box held above an input that dropped for a moment: what is under
     // the input comes up as far, over the rows the box has left.
     const drop = @as(c_int, lift.drop) * cell_h;
-    const below_y = padding + (@as(c_int, lift.last) + 1) * cell_h;
-    const below_h = rect.h - padding - below_y;
+    const below_y = top + (@as(c_int, lift.last) + 1) * cell_h;
+    const below_h = rect.h - below_y;
     if (drop > 0 and below_h > 0) {
-        fill(renderer, rect.x + padding, rect.y + below_y - drop, content_w, below_h + drop);
-        copyUp(renderer, tex, rect.x, rect.y, padding, below_y, content_w, below_h, drop);
+        fill(renderer, rect.x + left, rect.y + below_y - drop, content_w, below_h + drop);
+        copyUp(renderer, tex, rect.x, rect.y, left, below_y, content_w, below_h, drop);
     }
 }
 
-fn insetRect(rect: Rect, by: c_int) Rect {
-    return .{ .x = rect.x + by, .y = rect.y + by, .w = rect.w - by * 2, .h = rect.h - by * 2 };
+fn unitAlpha(opacity: f32) u8 {
+    return @intFromFloat(@round(std.math.clamp(opacity, 0, 1) * 255));
 }
 
-/// The wash covers all of `rect`; the border sits `inset` inside it.
-fn drawInactiveBorder(renderer: *c.SDL_Renderer, rect: Rect, inset: c_int, color: c.SDL_Color, ui_scale: f32) void {
-    // Yellow wash over the pane: 1/4 of the border's alpha (~20% at the default 204).
+/// How strongly a pane's text shows. `stands_out`: focused, or waiting for you.
+fn textOpacity(away: bool, is_grid_view: bool, stands_out: bool) f32 {
+    // In the background no tile is the focused one: all fade alike.
+    if (away) return away_opacity;
+    return if (is_grid_view and !stands_out) unfocused_opacity else 1;
+}
+
+fn fillRect(renderer: *c.SDL_Renderer, rect: Rect, color: c.SDL_Color, opacity: f32) void {
+    if (rect.w <= 0 or rect.h <= 0) return;
     _ = c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND);
-    _ = c.SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, color.a / 4);
+    _ = c.SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, unitAlpha(opacity));
     _ = c.SDL_RenderFillRect(renderer, &c.SDL_FRect{
         .x = @floatFromInt(rect.x),
         .y = @floatFromInt(rect.y),
         .w = @floatFromInt(rect.w),
         .h = @floatFromInt(rect.h),
     });
-    primitives.drawThickBorder(renderer, insetRect(rect, inset), dpi.scale(attention_thickness, ui_scale), 0, color);
 }
 
 fn renderSession(
     renderer: *c.SDL_Renderer,
+    bar_fonts: *const name_bar.Fonts,
     session: *SessionState,
     view: *SessionViewState,
     cache_entry: *RenderCache.Entry,
     rect: Rect,
+    head: Head,
     scale: f32,
     is_focused: bool,
-    apply_effects: bool,
     font: *font_mod.Font,
     term_cols: u16,
     term_rows: u16,
@@ -403,8 +428,8 @@ fn renderSession(
     theme: *const colors.Theme,
     ui_scale: f32,
 ) RenderError!void {
-    try renderSessionContent(renderer, session, view, rect, scale, is_focused, font, term_cols, term_rows, current_time_ms, is_grid_view, theme, ui_scale);
-    renderSessionOverlays(renderer, session, view, rect, is_focused, apply_effects, current_time_ms, is_grid_view, theme, ui_scale);
+    try renderSessionContent(renderer, session, view, rect, head, scale, is_focused, font, term_cols, term_rows, current_time_ms, is_grid_view, theme, ui_scale);
+    renderSessionOverlays(renderer, bar_fonts, session, view, cache_entry, rect, head, is_focused, current_time_ms, is_grid_view, theme, ui_scale);
     cache_entry.presented_epoch = session.render_epoch;
 }
 
@@ -413,6 +438,7 @@ fn renderSessionContent(
     session: *SessionState,
     view: *const SessionViewState,
     rect: Rect,
+    head: Head,
     scale: f32,
     is_focused: bool,
     font: *font_mod.Font,
@@ -463,13 +489,11 @@ fn renderSessionContent(
     const cell_width_actual: c_int = @max(1, @as(c_int, @intFromFloat(@as(f32, @floatFromInt(base_cell_width)) * scale)));
     const cell_height_actual: c_int = @max(1, @as(c_int, @intFromFloat(@as(f32, @floatFromInt(base_cell_height)) * scale)));
 
-    const padding: c_int = dpi.scale(terminal_padding, ui_scale);
-    const drawable_w: c_int = rect.w - padding * 2;
-    const drawable_h: c_int = rect.h - padding * 2;
-    if (drawable_w <= 0 or drawable_h <= 0) return;
-
-    const origin_x: c_int = rect.x + padding;
-    const origin_y: c_int = rect.y + padding;
+    const content = pane_frame.contentUnder(rect, head, ui_scale) orelse return;
+    const drawable_w: c_int = content.w;
+    const drawable_h: c_int = content.h;
+    const origin_x: c_int = content.x;
+    const origin_y: c_int = content.y;
 
     const max_cols_fit: usize = @intCast(@max(0, @divFloor(drawable_w, cell_width_actual)));
     const max_rows_fit: usize = @intCast(@max(0, @divFloor(drawable_h, cell_height_actual)));
@@ -737,102 +761,88 @@ test "grid active screen rendering follows cursor row" {
     try std.testing.expectEqual(@as(usize, 0), activeScreenRowOffset(50, 0, 49, true, false));
 }
 
+/// What goes over a pane's text: the fade, the needs-you tint, the name bar and
+/// the scrollbar.
 fn renderSessionOverlays(
     renderer: *c.SDL_Renderer,
+    bar_fonts: *const name_bar.Fonts,
     session: *SessionState,
     view: *SessionViewState,
+    cache_entry: *RenderCache.Entry,
     rect: Rect,
+    head: Head,
     is_focused: bool,
-    apply_effects: bool,
     current_time_ms: i64,
     is_grid_view: bool,
     theme: *const colors.Theme,
     ui_scale: f32,
 ) void {
+    // The solid bar. Full view has nothing to tell the pane apart from.
+    const picked = is_grid_view and is_focused and frame_window_focused;
     const has_attention = is_grid_view and view.attention;
-    const border_thickness: c_int = dpi.scale(attention_thickness, ui_scale);
+    const needs_you = has_attention and view.status == .awaiting_approval;
+    const under = Rect{ .x = rect.x, .y = rect.y + head.bar, .w = rect.w, .h = rect.h - head.bar };
 
-    const border_radius = dpi.scale(6, ui_scale);
-    // Drawn in grid view only, a gap inside the repo line's band.
-    const state_rect = insetRect(rect, dpi.scale(state_border_inset, ui_scale));
-
-    if (apply_effects) {
-        applyTvOverlay(renderer, state_rect, is_focused, theme);
-    }
-
+    const faded = 1 - textOpacity(!frame_window_focused, is_grid_view, picked or needs_you);
+    if (faded > 0) fillRect(renderer, under, theme.background, faded);
+    if (needs_you) fillRect(renderer, under, theme.palette[3], needs_you_tint);
     if (is_grid_view) {
-        if (!is_focused) {
-            const base_border = theme.selection;
-            primitives.drawThickBorder(renderer, state_rect, border_thickness, border_radius, base_border);
-        }
-
-        if (is_focused and frame_window_focused) {
-            // Selected pane while Cadre is focused: solid accent border. When
-            // the app is backgrounded, render() draws a solid yellow border here
-            // instead, so this solid one is suppressed to avoid doubling up.
-            const focus_accent = theme.accent;
-            // With an attention border too, this one goes around it, in the gap: inside is text.
-            const inset: c_int = if (has_attention) -border_thickness else 0;
-            const focus_rect = insetRect(state_rect, inset);
-            if (focus_rect.w > 0 and focus_rect.h > 0) {
-                primitives.drawThickBorder(renderer, focus_rect, border_thickness, border_radius, focus_accent);
-            }
-        }
+        const line = dpi.scale(1, ui_scale);
+        fillRect(renderer, .{ .x = under.x + under.w - line, .y = under.y, .w = line, .h = under.h }, theme.foreground, divider_opacity);
     }
 
+    const bar = Rect{ .x = rect.x, .y = rect.y, .w = rect.w, .h = head.bar };
+    const color = view.repo_color orelse colors.shadeToward(theme.foreground, theme.background, 0.4);
+    fillRect(renderer, bar, theme.background, 1);
+    fillRect(renderer, bar, color, if (picked) 1 else if (view.repo_color != null) bar_tint else bar_tint_grey);
+
+    var room = bar.w;
     if (has_attention) {
-        const yellow = theme.palette[3];
-        const base_green = theme.palette[2];
-        const done_green = c.SDL_Color{
-            .r = @intCast(std.math.clamp(@as(i32, base_green.r) - 30, 0, 255)),
-            .g = @intCast(std.math.clamp(@as(i32, base_green.g) + 30, 0, 255)),
-            .b = @intCast(std.math.clamp(@as(i32, base_green.b) - 20, 0, 255)),
-            .a = 255,
-        };
-        const color = switch (view.status) {
-            .awaiting_approval => blk: {
-                const phase_ms: f32 = @floatFromInt(@mod(current_time_ms, @as(i64, 1000)));
-                const pulse = 0.5 + 0.5 * std.math.sin(phase_ms / 1000.0 * 2.0 * std.math.pi);
-                const base_alpha: u8 = @intFromFloat(170 + 70 * pulse);
-                break :blk c.SDL_Color{ .r = yellow.r, .g = yellow.g, .b = yellow.b, .a = base_alpha };
-            },
-            .done => blk: {
-                break :blk c.SDL_Color{ .r = done_green.r, .g = done_green.g, .b = done_green.b, .a = 230 };
-            },
-            else => c.SDL_Color{ .r = yellow.r, .g = yellow.g, .b = yellow.b, .a = 230 },
-        };
-        primitives.drawThickBorder(renderer, state_rect, border_thickness, border_radius, color);
-
-        // "Needs you" (awaiting_approval) keeps a translucent fill overlay on top
-        // of its pulsing border so it really stands out; "done" is border-only.
-        if (view.status == .awaiting_approval) {
-            _ = c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND);
-            _ = c.SDL_SetRenderDrawColor(renderer, yellow.r, yellow.g, yellow.b, 55);
-            _ = c.SDL_RenderFillRect(renderer, &c.SDL_FRect{
-                .x = @floatFromInt(rect.x),
-                .y = @floatFromInt(rect.y),
-                .w = @floatFromInt(rect.w),
-                .h = @floatFromInt(rect.h),
-            });
+        const box_w = @min(dpi.scale(status_box_pt, ui_scale), @divFloor(bar.w, 4));
+        room -= box_w;
+        const status = statusColor(view.status, theme, current_time_ms);
+        fillRect(renderer, .{ .x = bar.x + room, .y = bar.y, .w = box_w, .h = bar.h }, status, @as(f32, @floatFromInt(status.a)) / 255);
+    }
+    const margin = dpi.scale(8, ui_scale);
+    const ink = if (!picked) color else if (theme.isLight()) c.SDL_Color{ .r = 255, .g = 255, .b = 255, .a = 255 } else c.SDL_Color{ .r = 29, .g = 29, .b = 27, .a = 255 };
+    room -= margin * 2;
+    const label = &cache_entry.label;
+    label.update(renderer, bar_fonts, name_bar.Names.of(session), ink, room);
+    if (label.texture) |tex| {
+        const w = @min(label.w, room);
+        if (w > 0) {
+            const src = c.SDL_FRect{ .x = 0, .y = 0, .w = @floatFromInt(w), .h = @floatFromInt(label.h) };
+            const dst = c.SDL_FRect{ .x = @floatFromInt(bar.x + margin), .y = @floatFromInt(bar.y + @divFloor(bar.h - label.h, 2)), .w = src.w, .h = src.h };
+            _ = c.SDL_RenderTexture(renderer, tex, &src, &dst);
         }
     }
 
-    if (is_grid_view) {
-        if (view.repo_line) |color| {
-            var buf: [8]Rect = undefined;
-            _ = c.SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, color.a);
-            for (repo_colors.outline(rect, dpi.scale(repo_line_thickness, ui_scale), view.repo_join, &buf)) |part| {
-                _ = c.SDL_RenderFillRect(renderer, &c.SDL_FRect{
-                    .x = @floatFromInt(part.x),
-                    .y = @floatFromInt(part.y),
-                    .w = @floatFromInt(part.w),
-                    .h = @floatFromInt(part.h),
-                });
-            }
-        }
-    }
+    renderTerminalScrollbar(renderer, session, view, rect, head, theme, ui_scale);
+}
 
-    renderTerminalScrollbar(renderer, session, view, rect, theme, ui_scale);
+/// The status box's colour; "needs you" pulses.
+fn statusColor(status: app_state.SessionStatus, theme: *const colors.Theme, now_ms: i64) c.SDL_Color {
+    var color = theme.palette[3];
+    switch (status) {
+        .awaiting_approval => {
+            const phase = @as(f32, @floatFromInt(@mod(now_ms, 1000))) / 1000.0;
+            color.a = @intFromFloat(205 + 50 * @sin(phase * 2.0 * std.math.pi));
+        },
+        .done => {
+            const green = theme.palette[2];
+            color = .{ .r = green.r -| 30, .g = green.g +| 30, .b = green.b -| 20, .a = 255 };
+        },
+        else => color.a = 255,
+    }
+    return color;
+}
+
+test "every tile but the focused or waiting one is fainter, all of them with Cadre in the background" {
+    try std.testing.expectEqual(@as(f32, 1), textOpacity(false, true, true));
+    try std.testing.expectEqual(unfocused_opacity, textOpacity(false, true, false));
+    try std.testing.expectEqual(@as(f32, 1), textOpacity(false, false, false)); // full view
+    try std.testing.expectEqual(away_opacity, textOpacity(true, false, false));
+    try std.testing.expectEqual(away_opacity, textOpacity(true, true, false));
 }
 
 fn renderTerminalScrollbar(
@@ -840,6 +850,7 @@ fn renderTerminalScrollbar(
     session: *SessionState,
     view: *SessionViewState,
     rect: Rect,
+    head: Head,
     theme: *const colors.Theme,
     ui_scale: f32,
 ) void {
@@ -851,7 +862,7 @@ fn renderTerminalScrollbar(
         view.terminal_scrollbar.hideNow();
         return;
     };
-    const content_rect = terminalContentRect(rect, ui_scale) orelse {
+    const content_rect = pane_frame.contentUnder(rect, head, ui_scale) orelse {
         view.terminal_scrollbar.hideNow();
         return;
     };
@@ -867,19 +878,6 @@ fn renderTerminalScrollbar(
     };
     scrollbar.render(renderer, layout, theme, &view.terminal_scrollbar);
     view.terminal_scrollbar.markDrawn();
-}
-
-fn terminalContentRect(rect: Rect, ui_scale: f32) ?Rect {
-    const padding = dpi.scale(terminal_padding, ui_scale);
-    const padded_w = rect.w - padding * 2;
-    const padded_h = rect.h - padding * 2;
-    if (padded_w <= 0 or padded_h <= 0) return null;
-    return .{
-        .x = rect.x + padding,
-        .y = rect.y + padding,
-        .w = padded_w,
-        .h = padded_h,
-    };
 }
 
 fn releaseCacheTexture(cache_entry: *RenderCache.Entry) void {
@@ -1011,13 +1009,14 @@ fn synchronizedOutputHoldsCache(
 
 fn refreshSessionCacheTexture(
     renderer: *c.SDL_Renderer,
+    bar_fonts: *const name_bar.Fonts,
     session: *SessionState,
     view: *SessionViewState,
     cache_entry: *RenderCache.Entry,
     rect: Rect,
+    head: Head,
     scale: f32,
     is_focused: bool,
-    apply_effects: bool,
     font: *font_mod.Font,
     term_cols: u16,
     term_rows: u16,
@@ -1040,9 +1039,9 @@ fn refreshSessionCacheTexture(
     _ = c.SDL_RenderClear(renderer);
 
     const local_rect = Rect{ .x = 0, .y = 0, .w = rect.w, .h = rect.h };
-    try renderSessionContent(renderer, session, view, local_rect, scale, is_focused, font, term_cols, term_rows, current_time_ms, is_grid_view, theme, ui_scale);
+    try renderSessionContent(renderer, session, view, local_rect, head, scale, is_focused, font, term_cols, term_rows, current_time_ms, is_grid_view, theme, ui_scale);
     if (cache_overlays) {
-        renderSessionOverlays(renderer, session, view, local_rect, is_focused, apply_effects, current_time_ms, is_grid_view, theme, ui_scale);
+        renderSessionOverlays(renderer, bar_fonts, session, view, cache_entry, local_rect, head, is_focused, current_time_ms, is_grid_view, theme, ui_scale);
     }
     cache_entry.cache_epoch = session.render_epoch;
     cache_entry.cache_composition = composition;
@@ -1061,13 +1060,14 @@ fn renderCachedTexture(renderer: *c.SDL_Renderer, tex: *c.SDL_Texture, rect: Rec
 
 fn renderSessionCached(
     renderer: *c.SDL_Renderer,
+    bar_fonts: *const name_bar.Fonts,
     session: *SessionState,
     view: *SessionViewState,
     cache_entry: *RenderCache.Entry,
     rect: Rect,
+    head: Head,
     scale: f32,
     is_focused: bool,
-    apply_effects: bool,
     render_overlays: bool,
     wave_effect: ?WaveEffect,
     font: *font_mod.Font,
@@ -1092,7 +1092,7 @@ fn renderSessionCached(
         if (cache_entry.texture) |tex| {
             const sync_holding = synchronizedOutputHoldsCache(session, cache_entry, composition);
             if (!sync_holding and cacheNeedsRefresh(cache_entry, session.render_epoch, composition, render_mode)) {
-                try refreshSessionCacheTexture(renderer, session, view, cache_entry, rect, scale, is_focused, apply_effects, font, term_cols, term_rows, current_time_ms, cache_overlays, composition, is_grid_view, theme, ui_scale);
+                try refreshSessionCacheTexture(renderer, bar_fonts, session, view, cache_entry, rect, head, scale, is_focused, font, term_cols, term_rows, current_time_ms, cache_overlays, composition, is_grid_view, theme, ui_scale);
             }
 
             if (wave_effect) |wave| {
@@ -1102,7 +1102,7 @@ fn renderSessionCached(
             }
 
             if (render_overlays and composition == .content_only) {
-                renderSessionOverlays(renderer, session, view, rect, is_focused, apply_effects, current_time_ms, is_grid_view, theme, ui_scale);
+                renderSessionOverlays(renderer, bar_fonts, session, view, cache_entry, rect, head, is_focused, current_time_ms, is_grid_view, theme, ui_scale);
             }
             cache_entry.presented_epoch = session.render_epoch;
             return;
@@ -1110,11 +1110,11 @@ fn renderSessionCached(
     }
 
     if (render_overlays) {
-        try renderSession(renderer, session, view, cache_entry, rect, scale, is_focused, apply_effects, font, term_cols, term_rows, current_time_ms, is_grid_view, theme, ui_scale);
+        try renderSession(renderer, bar_fonts, session, view, cache_entry, rect, head, scale, is_focused, font, term_cols, term_rows, current_time_ms, is_grid_view, theme, ui_scale);
         return;
     }
 
-    try renderSessionContent(renderer, session, view, rect, scale, is_focused, font, term_cols, term_rows, current_time_ms, is_grid_view, theme, ui_scale);
+    try renderSessionContent(renderer, session, view, rect, head, scale, is_focused, font, term_cols, term_rows, current_time_ms, is_grid_view, theme, ui_scale);
     cache_entry.presented_epoch = session.render_epoch;
 }
 
@@ -1179,23 +1179,6 @@ fn renderWaveStrips(
         };
         _ = c.SDL_RenderTexture(renderer, tex, &src_rect, &dst_rect);
     }
-}
-
-fn applyTvOverlay(renderer: *c.SDL_Renderer, rect: Rect, is_focused: bool, theme: *const colors.Theme) void {
-    _ = c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND);
-
-    const radius: c_int = 12;
-
-    const border_color = if (is_focused) blk: {
-        const acc = theme.accent;
-        break :blk c.SDL_Color{ .r = acc.r, .g = acc.g, .b = acc.b, .a = 190 };
-    } else blk: {
-        const sel = theme.selection;
-        break :blk c.SDL_Color{ .r = sel.r, .g = sel.g, .b = sel.b, .a = 170 };
-    };
-
-    _ = c.SDL_SetRenderDrawColor(renderer, border_color.r, border_color.g, border_color.b, border_color.a);
-    primitives.drawRoundedBorder(renderer, rect, radius);
 }
 
 fn getCellColor(

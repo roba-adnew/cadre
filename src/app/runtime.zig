@@ -37,6 +37,7 @@ fn windowTitle() [*:0]const u8 {
     return if (std.posix.getenv("CADRE_CONFIG_DIR") != null) "CADRE (dev)" else app_name;
 }
 const input = @import("../input/mapper.zig");
+const pane_frame = @import("../render/pane_frame.zig");
 const renderer_mod = @import("../render/renderer.zig");
 const pty_mod = @import("../pty.zig");
 const font_mod = @import("../font.zig");
@@ -2327,8 +2328,7 @@ fn carryViewState(src: *SessionViewState, dst: *SessionViewState) void {
 /// Free a slot's cached texture (renderer-bound) and forget its epochs.
 fn dropCacheEntry(cache: *renderer_mod.RenderCache, idx: usize) void {
     if (idx >= cache.entries.len) return;
-    if (cache.entries[idx].texture) |tex| c.SDL_DestroyTexture(tex);
-    cache.entries[idx] = .{};
+    cache.entries[idx].deinit();
 }
 
 /// The window an SDL event names, or null for windowless events (QUIT,
@@ -2546,10 +2546,6 @@ const Window = struct {
         std.debug.print("Grid cell terminal size: {d}x{d}; full size: {d}x{d}\n", .{ initial_sizes.grid(0).cols, initial_sizes.grid(0).rows, self.full_cols, self.full_rows });
         std.debug.print("Starting with {d}x{d} grid: {s}\n", .{ self.grid.cols, self.grid.rows, app.shell_path });
 
-        const terminal_padding = dpi.scale(renderer_mod.terminal_padding, self.ui_scale);
-        const usable_width = @max(0, self.render_width - terminal_padding * 2);
-        const usable_height = @max(0, self.render_height - terminal_padding * 2);
-
         // Each session seeds at its own tile's size (restored terminals spawn
         // with it). The first applyTerminalLayoutIfSizeChanged promotes the
         // focused session to full size if the initial view is Full.
@@ -2572,8 +2568,8 @@ const Window = struct {
             sessions[i] = try app.allocSession(i, .{
                 .ws_row = tile.rows,
                 .ws_col = tile.cols,
-                .ws_xpixel = @intCast(usable_width),
-                .ws_ypixel = @intCast(usable_height),
+                .ws_xpixel = tile.width_px,
+                .ws_ypixel = tile.height_px,
             });
         }
 
@@ -2656,6 +2652,7 @@ const Window = struct {
 
         self.render_cache = try renderer_mod.RenderCache.init(allocator, grid_layout.max_terminals);
         errdefer self.render_cache.deinit();
+        self.render_cache.bar_fonts.other_path = app.ui_font_cache.regular_path;
 
         self.foreground_cache = ForegroundProcessCache{};
 
@@ -2859,8 +2856,7 @@ const Window = struct {
     /// Computes both terminal sizes from the raw render dimensions; full_size
     /// gives up the docked composer's rows.
     fn computeTerminalSizes(self: *Window) layout.Sizes {
-        const full_render_height = @max(0, self.render_height - self.composer_height);
-        return layout.calculateTerminalSizes(&self.font, self.gridLines(), self.render_width, full_render_height, self.grid_font.cell_width, self.grid_font.cell_height, self.ui_scale);
+        return layout.calculateTerminalSizes(&self.font, self.gridLines(), self.render_width, self.render_height, self.composer_height, self.grid_font.cell_width, self.grid_font.cell_height, self.ui_scale);
     }
 
     /// Where every grid tile is.
@@ -2871,10 +2867,9 @@ const Window = struct {
     /// The least a grid line may leave a tile along `axis`: a few columns
     /// (or rows) of the grid font, so no tile collapses.
     fn minTilePx(self: *const Window, axis: grid_layout.Axis) c_int {
-        const padding = dpi.scale(renderer_mod.terminal_padding, self.ui_scale) * 2;
-        return padding + switch (axis) {
-            .col => self.grid_font.cell_width * min_tile_cols,
-            .row => self.grid_font.cell_height * min_tile_rows,
+        return switch (axis) {
+            .col => dpi.scale(pane_frame.side_pt, self.ui_scale) * 2 + self.grid_font.cell_width * min_tile_cols,
+            .row => dpi.scale(pane_frame.bar_min_pt, self.ui_scale) + dpi.scale(pane_frame.bottom_pt, self.ui_scale) + self.grid_font.cell_height * min_tile_rows,
         };
     }
 
@@ -5162,9 +5157,7 @@ const Window = struct {
                 log.info("frame trace before render", .{});
             }
             for (self.session_interaction_component.viewSlice(), 0..) |*view, i| {
-                view.repo_line = app.repo_colors.colorOf(sessions, i, &app.theme, now);
-                // Tiles on the move aren't side by side: each has its own line until they settle.
-                view.repo_join = if (self.anim_state.mode == .Grid) repo_colors.joinOf(sessions, i, self.grid.cols) else .{};
+                view.repo_color = app.repo_colors.colorOf(sessions, i, &app.theme, now);
             }
             renderer_mod.render(
                 self.pw.renderer,
@@ -5277,6 +5270,7 @@ pub fn run() !void {
     app.notify_queue = NotificationQueue{};
     defer app.notify_queue.deinit(allocator);
 
+    app.repo_colors = .{};
     app.control_queue = ControlQueue{};
     defer app.control_queue.deinit(allocator);
 

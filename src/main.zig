@@ -36,6 +36,8 @@ test {
     _ = @import("input/mapper.zig");
     _ = @import("render/renderer.zig");
     _ = @import("render/repo_colors.zig");
+    _ = @import("render/pane_frame.zig");
+    _ = @import("render/name_bar.zig");
     _ = @import("git_dir.zig");
     _ = @import("ui/components/find_bar.zig");
     _ = @import("tmux.zig");

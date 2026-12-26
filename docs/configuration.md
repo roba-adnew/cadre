@@ -39,7 +39,7 @@ local transcript that can be stale (the bridged-resume "rewind"). See ADR-015 in
   on the socket, so leftovers from crashes or closed terminals don't accumulate.
 - **Automatic fallback:** if `tmux` isn't installed, Cadre spawns a direct
   shell exactly as before — no configuration needed.
-- **Known limitations (phase 1):** the attention/approval border may not light up
+- **Known limitations (phase 1):** the needs-you box may not light up
   on a *reattached* agent; deep scrollback above the visible screen is not
   reconstructed on reattach (the conversation state is intact); a full machine
   reboot loses the live session and falls back to a fresh shell; and only one
@@ -101,7 +101,7 @@ mode = "light"          # "light" = Cacha light preset; omit/"dark" = default da
 background = "#262624"  # Terminal background color
 foreground = "#B5BDC8"  # Default text color
 selection = "#1B2230"   # Selection highlight color
-accent = "#61AFEF"      # Accent color (focused borders, UI elements)
+accent = "#61AFEF"      # Accent color (UI elements)
 ```
 
 Colors are specified in hexadecimal format (`#RRGGBB` or `RRGGBB`).
@@ -172,7 +172,7 @@ sound = true  # Play a macOS system chime when an agent needs approval or
 ```
 
 The chime only plays when Cadre is **not** the frontmost app — when it's
-focused, the pulsing pane border is the signal instead. Distinct sounds are used
+focused, the pulsing box in the pane's name bar is the signal instead. Distinct sounds are used
 for "needs approval" (Ping) and "done" (Glass). macOS only; set `sound = false`
 to silence.
 

@@ -88,8 +88,8 @@ pub const GridConfig = struct {
 pub const UiConfig = struct {
     show_hotkey_feedback: bool = true,
     enable_animations: bool = true,
-    /// Opacity (0-255) of the yellow border (plus a 1/4-strength tint) drawn over every pane
-    /// when the Cadre window is NOT the frontmost app. 0 disables it.
+    /// Opacity (0-255) of the yellow line around the window when Cadre is NOT the
+    /// frontmost app; the panes' text is fainter then too. 0 disables both.
     inactive_overlay_alpha: i32 = 204,
 };
 
@@ -1264,7 +1264,7 @@ pub const Config = struct {
             \\# [ui]
             \\# show_hotkey_feedback = true
             \\# enable_animations = true
-            \\# inactive_overlay_alpha = 204  # 0-255 opacity of the yellow "not focused" pane border + faint tint (0 = off)
+            \\# inactive_overlay_alpha = 204  # 0-255 opacity of the yellow line round a window in the background, text fainter too (0 = off)
             \\
             \\# Notification options
             \\# [notifications]

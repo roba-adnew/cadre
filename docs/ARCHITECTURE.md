@@ -32,7 +32,7 @@ graph TD
     end
 
     subgraph Rendering Layer
-        REN["render/renderer.zig<br/><i>Terminals, borders, animations</i>"]
+        REN["render/renderer.zig<br/><i>Terminals, name bars, animations</i>"]
         FONT["font.zig + font_cache.zig<br/><i>HarfBuzz shaping, glyph LRU</i>"]
         GFX["gfx/*<br/><i>Box drawing, primitives</i>"]
     end
@@ -553,7 +553,7 @@ Status notifications -> SessionStatus updated (idle -> awaiting_approval)
 Story notifications  -> StoryOverlay opens with file content
     |
     v
-Renderer draws attention border / story overlay
+Renderer draws the name bar's state box and tint / story overlay
 ```
 
 Status semantics: `awaiting_approval` ("needs you") and `done` are sticky
@@ -565,22 +565,27 @@ which maps only `permission_prompt` / `agent_needs_input` / `elicitation_dialog`
 payloads to `awaiting_approval` and ignores the rest (`idle_prompt`,
 `auth_success`, ...), so an idle session is never flagged as needing the user.
 
-### Repo Colour Path
+### Name Bar Path
 
 ```
-SessionState cwd changes -> git_dir.repoKey (hash of the repo's common .git dir,
-    |                       the same for its subfolders and worktrees)
+SessionState cwd check -> git_dir.placeOf: the repo's key (hash of its common
+    |                      .git dir, the same for subfolders and worktrees), its
+    |                      name, and the worktree or branch ("" on main)
     v
 Window render, each frame -> App.repo_colors.colorOf (render/repo_colors.zig):
     |                       a colour when another visible terminal in the window
-    |                       has the same key -> SessionViewState.repo_line;
-    |                       joinOf: which neighbours share it -> repo_join
-    |                       (settled grid only, none while tiles move)
+    |                       is in the same repo -> SessionViewState.repo_color
     v
-renderSessionOverlays draws a 2 pt line along the tile's edge, a 4 pt gap
-    around the 2 pt state border (which stays in its inner place on tiles without a repo line); a joined tile draws only its part of the group's outline
-    (repo_colors.outline), out to its own edge where the neighbour's part goes on
+renderSessionOverlays draws, over the pane's text: the fade, the needs-you tint,
+    the divider, the bar, its state box and its text (name_bar.Label, a texture
+    per RenderCache entry, redrawn only when a name, colour or width changes)
 ```
+
+`render/pane_frame.zig` divides a pane into its bar and its rows (`headOf`,
+`contentOf`), in full view and in the grid. PTY sizing (`app/layout.zig`), the
+renderer, mouse hits (`session_interaction.zig`) and the composer all go through
+it. The bar is 18 pt plus pixels no whole row fits in, up to 22 pt, and at least
+6 pt stay free under the last row.
 
 The four colours are kept per repo for the process's lifetime (not persisted) and
 shared by all windows; a colour moves to another repo only when all are taken and
@@ -702,7 +707,9 @@ Rotate: rename active file to cadre-<UTC timestamp>.log and continue in new acti
 | `os/host.zig` | `cadre host <program>`: Cadre-signed TCC process host for pane shells and agents (disclaimed re-exec, child supervision, signal forwarding, a hard link that keeps the program's file on disk while it runs) and the versioned bundle copy hosts run from (`prepareHostExe`). See ADR-016 | `isHostInvocation()`, `run()`, `prepareHostExe()`, `shouldForward()`, `keepFile()`, `pruneKept()` | std, libSystem (`posix_spawn`, libquarantine) |
 | `voice_switch.zig` | The switches for voice readout of Claude's replies (the daemon in `~/.claude/tts/`, outside Cadre): terminal N (N = `CADRE_SESSION_ID` = `persist_index`, which Claude Code's hooks inherit) talks while `unmuted/<N>` exists, else is quiet while `~/.claude/tts/off` or `muted/<N>` exists, else talks (`voiceOf`). The mic turns one terminal on (removes `muted/<N>`, and creates `unmuted/<N>` while `off` exists) or off (removes `unmuted/<N>`, creates `muted/<N>`); the pill turns every terminal on (removes `off` and every `muted/*`) or off (creates `off`, removes every `unmuted/*`). Turning off sends `POST /stop` (or `/stop?session=N`) to `127.0.0.1:47321` from a detached thread (a refused connection means nothing is playing). `SessionState.despawn` removes both of N's files (`forget`), since a later terminal can get N. `App.pollVoice` reads them once a second into `SessionState.voice` and `UiHost.voice_on`, which is on while any terminal talks | `Voice`, `voiceOf()`, `isOn()`, `set()`, `voiceOfTerminal()`, `setTerminal()`, `forget()` | std (fs, net, Thread) |
 | `tmux.zig` | tmux-backed session persistence (on by default when `tmux` is present): resolves tmux, manages a stable private socket + transparent-layer config, and builds the per-session `new-session -A` wrapper so shells/agents survive an Cadre restart and reattach live (see ADR-015) | `Persist`, `buildPersist()`, `freePersist()` | std (posix) |
-| `render/renderer.zig` | Scene rendering: terminals, borders, animations, terminal scrollbar painting; in full view and on a settled grid tile, `liftPromptRows` redraws the top rule and prompt mark of Claude's input box higher when the composer's box has grown above it (`ui/types.PromptLift`) | `render()`, `RenderCache`, per-session texture management | `font`, `font_cache`, `gfx/*`, `anim/easing`, `app/app_state`, `ui/components/scrollbar`, `c` |
+| `render/pane_frame.zig` | How a pane is divided into name bar and rows | `headOf()`, `contentOf()`, `Head.mix()` | `geom`, `dpi` |
+| `render/name_bar.zig` | A name bar's text: repo, branch or worktree, agent, shortened to fit; the system font in three weights | `Names`, `Fonts`, `Label` | `c`, `git_dir` |
+| `render/renderer.zig` | Scene rendering: terminals, name bars, animations, terminal scrollbar painting; in full view and on a settled grid tile, `liftPromptRows` redraws the top rule and prompt mark of Claude's input box higher when the composer's box has grown above it (`ui/types.PromptLift`) | `render()`, `RenderCache`, per-session texture management | `font`, `font_cache`, `gfx/*`, `anim/easing`, `app/app_state`, `ui/components/scrollbar`, `c` |
 | `font.zig` + `font_cache.zig` | Font rendering, HarfBuzz shaping, glyph LRU cache, shared font cache | `Font`, `openFont()`, `renderGlyph()`, `FontCache`, `getOrCreate()` | `font_paths`, `c` (SDL3_ttf) |
 | `gfx/*` (box_drawing, primitives, icons) | Procedural box-drawing characters (U+2500-U+257F), rounded/thick border helpers, bezier arrow rendering, and small icons drawn from shapes (the composer's pencil, `>_` prompt and microphone; the strip's ☰ menu) | `renderBoxDrawing()`, `drawThickLine()`, `drawRoundedRect()`, `drawThickBorder()`, `fillRoundedRect()`, `renderBezierArrow()`, `icons.pencil()`, `icons.prompt()`, `icons.mic()`, `icons.menu()` | `c` |
 | `ui/root.zig` | UI component registry, z-index dispatch, action drain | `UiRoot`, `register()`, `handleEvent()`, `update()`, `render()`, `needsFrame()` | `ui/component`, `ui/types` |
@@ -872,7 +879,7 @@ Rotate: rename active file to cadre-<UTC timestamp>.log and continue in new acti
   - Scrollback routing: the shell runs full-screen *inside* tmux, so scrolled-off lines live in tmux's history buffer, not Cadre's ghostty-vt scrollback. Wheel events are routed to tmux copy-mode out-of-band (`tmux.scrollHistory` → `copy-mode -e` + `send-keys -X -N <n> scroll-{up,down}`), so panes scroll in both grid and focus view without turning on tmux mouse mode (which would hijack clicks/drag-select).
 - **Layer boundary:** `tmux.zig` (a session-layer helper alongside `shell.zig`/`pty.zig`) owns tmux specifics; `shell.zig` builds the wrapped argv in the forked child; `session/state.zig` decides per-spawn whether to wrap. Null (tmux not on `PATH`) spawns a direct shell exactly as before, so the feature degrades gracefully when tmux is absent.
 - **Known limitations (accepted; phase-1 scope):**
-  - *Attention border on reattach* — status notifications route by a per-spawn numeric id over a pid-based socket, both regenerated each launch, so a reattached agent's status (awaiting_approval, etc.) is not delivered/matched. Fixing it correctly requires a stable, persisted per-session identity.
+  - *Attention state on reattach* — status notifications route by a per-spawn numeric id over a pid-based socket, both regenerated each launch, so a reattached agent's status (awaiting_approval, etc.) is not delivered/matched. Fixing it correctly requires a stable, persisted per-session identity.
   - *Scrollback under tmux* — live history lives in tmux's 50k-line buffer, not Cadre's. Wheel-scroll reaches it via tmux copy-mode (`tmux.scrollHistory`). copy-mode is modal, but the next keystroke cancels it (`tmux.cancelCopyMode`, called from `SessionState.sendInput` when `scrolled_in_copy_mode` is set) so typing snaps back to the live prompt; scrolling to the bottom also auto-exits (`-e`). On reattach, history above the visible screen is still not repainted Cadre-side. Conversation state is intact.
   - *Full reboot* — when the tmux server is gone there is no live session to reattach; the slot spawns a fresh shell and re-runs `claude --resume <id>` from the id captured live before the reboot (see *Resume-id capture* above). Parity with an app-restart is limited to the *resumable* state — same terminals, slots, and cwd, each agent resumed from its transcript — not the live in-memory context, which cannot survive a power cycle. Resume still degrades to a bare shell in the saved cwd when no id was captured: Codex/Gemini have no live-capture hook yet (their id is only scraped at graceful quit, which a reboot skips), and non-macOS restores no terminals at all.
   - *Single instance* — the socket is shared per user. Two instances that share the same `persistence.toml` also share the `<epoch>` and so would still collide on `cadre-<epoch>-<n>`; instances under different `CADRE_CONFIG_DIR`s get distinct epochs and no longer collide. The startup graveyard drain only kills *detached* sessions, so it never nukes a concurrently-running instance's live panes.

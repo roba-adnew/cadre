@@ -5,6 +5,7 @@ const input = @import("../../input/mapper.zig");
 const open_url = @import("../../os/open.zig");
 const geom = @import("../../geom.zig");
 const primitives = @import("../../gfx/primitives.zig");
+const pane_frame = @import("../../render/pane_frame.zig");
 const renderer_mod = @import("../../render/renderer.zig");
 const dpi = @import("../../dpi.zig");
 const session_state = @import("../../session/state.zig");
@@ -1014,7 +1015,7 @@ pub const SessionInteractionComponent = struct {
         else
             self.drop_hint orelse return;
         const rect = sessionRectForIndex(host, slot) orelse return;
-        const thickness = dpi.scale(renderer_mod.grid_border_thickness + 2, host.ui_scale);
+        const thickness = dpi.scale(4, host.ui_scale);
         // Theme text color at reduced alpha: reads as a lifted outline on both
         // light and dark themes.
         const lift_fg = host.theme.chromeText();
@@ -1163,7 +1164,7 @@ pub const SessionInteractionComponent = struct {
         if (!session.spawned) return null;
         const terminal = session.terminal orelse return null;
         const session_rect = sessionRectForIndex(host, session_idx) orelse return null;
-        const content_rect = terminalContentRect(session_rect, host.ui_scale) orelse return null;
+        const content_rect = pane_frame.contentOf(session_rect, if (host.view_mode == .Full) host.full_font.cell_h else host.grid_cell_h, host.ui_scale) orelse return null;
         const bar = terminal.screens.active.pages.scrollbar();
         const metrics = scrollbar.Metrics.init(
             @as(f32, @floatFromInt(bar.total)),
@@ -1286,22 +1287,14 @@ fn fullViewCellFromMouse(
     term_rows: u16,
     ui_scale: f32,
 ) ?CellPosition {
-    const padding = dpi.scale(renderer_mod.terminal_padding, ui_scale);
-    const origin_x: c_int = padding;
-    const origin_y: c_int = padding;
-    const drawable_w: c_int = render_width - padding * 2;
-    const drawable_h: c_int = render_height - padding * 2;
-    if (drawable_w <= 0 or drawable_h <= 0) return null;
-
     const cell_w: c_int = font.cell_width;
     const cell_h: c_int = font.cell_height;
     if (cell_w == 0 or cell_h == 0) return null;
+    const content = pane_frame.contentOf(.{ .x = 0, .y = 0, .w = render_width, .h = render_height }, cell_h, ui_scale) orelse return null;
+    if (!geom.containsPoint(content, mouse_x, mouse_y)) return null;
 
-    if (mouse_x < origin_x or mouse_y < origin_y) return null;
-    if (mouse_x >= origin_x + drawable_w or mouse_y >= origin_y + drawable_h) return null;
-
-    const col = @as(u16, @intCast(@divFloor(mouse_x - origin_x, cell_w)));
-    const row = @as(u16, @intCast(@divFloor(mouse_y - origin_y, cell_h)));
+    const col = @as(u16, @intCast(@divFloor(mouse_x - content.x, cell_w)));
+    const row = @as(u16, @intCast(@divFloor(mouse_y - content.y, cell_h)));
     if (col >= term_cols or row >= term_rows) return null;
 
     return .{ .col = col, .row = row };
@@ -1321,23 +1314,9 @@ fn fullViewPinFromMouse(
 ) ?ghostty_vt.Pin {
     if (!session.spawned or session.terminal == null) return null;
 
-    const padding = dpi.scale(renderer_mod.terminal_padding, ui_scale);
-    const origin_x: c_int = padding;
-    const origin_y: c_int = padding;
-    const drawable_w: c_int = render_width - padding * 2;
-    const drawable_h: c_int = render_height - padding * 2;
-    if (drawable_w <= 0 or drawable_h <= 0) return null;
-
-    const cell_w: c_int = font.cell_width;
-    const cell_h: c_int = font.cell_height;
-    if (cell_w == 0 or cell_h == 0) return null;
-
-    if (mouse_x < origin_x or mouse_y < origin_y) return null;
-    if (mouse_x >= origin_x + drawable_w or mouse_y >= origin_y + drawable_h) return null;
-
-    const col = @as(u16, @intCast(@divFloor(mouse_x - origin_x, cell_w)));
-    const row = @as(u16, @intCast(@divFloor(mouse_y - origin_y, cell_h)));
-    if (col >= term_cols or row >= term_rows) return null;
+    const cell = fullViewCellFromMouse(mouse_x, mouse_y, render_width, render_height, font, term_cols, term_rows, ui_scale) orelse return null;
+    const col = cell.col;
+    const row = cell.row;
 
     const point = if (view.is_viewing_scrollback)
         ghostty_vt.point.Point{ .viewport = .{ .x = col, .y = row } }
@@ -1421,15 +1400,10 @@ fn gridViewHitFromMouse(
     const term_rows: c_int = terminal.rows;
     if (term_cols == 0 or term_rows == 0) return null;
 
-    const padding = dpi.scale(renderer_mod.terminal_padding, host.ui_scale);
-    const origin_x = tile.x + padding;
-    const origin_y = tile.y + padding;
-    const drawable_w = tile.w - padding * 2;
-    const drawable_h = tile.h - padding * 2;
-    if (drawable_w <= 0 or drawable_h <= 0) return null;
-    if (mouse_x < origin_x or mouse_y < origin_y) return null;
+    const content = pane_frame.contentOf(tile, host.grid_cell_h, host.ui_scale) orelse return null;
+    if (mouse_x < content.x or mouse_y < content.y) return null;
 
-    const hit = gridCellAt(mouse_x - origin_x, mouse_y - origin_y, drawable_w, drawable_h, host.grid_cell_w, host.grid_cell_h, term_cols, term_rows) orelse return null;
+    const hit = gridCellAt(mouse_x - content.x, mouse_y - content.y, content.w, content.h, host.grid_cell_w, host.grid_cell_h, term_cols, term_rows) orelse return null;
 
     const view = &views[idx];
     const point = if (view.is_viewing_scrollback)
@@ -1485,15 +1459,10 @@ fn gridTileCellFromMouse(
     if (term_cols == 0 or term_rows == 0) return null;
 
     const tile = host.lines.tileRect(session_idx);
-    const padding = dpi.scale(renderer_mod.terminal_padding, host.ui_scale);
-    const origin_x = tile.x + padding;
-    const origin_y = tile.y + padding;
-    const drawable_w = tile.w - padding * 2;
-    const drawable_h = tile.h - padding * 2;
-    if (drawable_w <= 0 or drawable_h <= 0) return null;
-    if (mouse_x < origin_x or mouse_y < origin_y) return null;
+    const content = pane_frame.contentOf(tile, host.grid_cell_h, host.ui_scale) orelse return null;
+    if (mouse_x < content.x or mouse_y < content.y) return null;
 
-    const hit = gridCellAt(mouse_x - origin_x, mouse_y - origin_y, drawable_w, drawable_h, host.grid_cell_w, host.grid_cell_h, @intCast(term_cols), @intCast(term_rows)) orelse return null;
+    const hit = gridCellAt(mouse_x - content.x, mouse_y - content.y, content.w, content.h, host.grid_cell_w, host.grid_cell_h, @intCast(term_cols), @intCast(term_rows)) orelse return null;
     return .{ .col = @intCast(hit.col), .row = @intCast(hit.row) };
 }
 
@@ -2095,19 +2064,6 @@ fn sessionRectForIndex(host: *const types.UiHost, idx: usize) ?geom.Rect {
             if (idx != host.focused_session) return null;
             return host.animating_rect orelse geom.Rect{ .x = 0, .y = 0, .w = host.window_w, .h = host.window_h };
         },
-    };
-}
-
-fn terminalContentRect(session_rect: geom.Rect, ui_scale: f32) ?geom.Rect {
-    const padding = dpi.scale(renderer_mod.terminal_padding, ui_scale);
-    const w = session_rect.w - padding * 2;
-    const h = session_rect.h - padding * 2;
-    if (w <= 0 or h <= 0) return null;
-    return .{
-        .x = session_rect.x + padding,
-        .y = session_rect.y + padding,
-        .w = w,
-        .h = h,
     };
 }
 

@@ -49,7 +49,7 @@ const UiComponent = @import("../component.zig").UiComponent;
 const UiRoot = @import("../root.zig").UiRoot;
 const FirstFrameGuard = @import("../first_frame_guard.zig").FirstFrameGuard;
 const view_mod = @import("composer_view.zig");
-const renderer_mod = @import("../../render/renderer.zig");
+const pane_frame = @import("../../render/pane_frame.zig");
 const easing = @import("../../anim/easing.zig");
 const icons = @import("../../gfx/icons.zig");
 const prompt_history = @import("../../app/prompt_history.zig");
@@ -188,7 +188,7 @@ pub fn dockArea(host: *const types.UiHost) ?Rect {
     if (host.view_mode != .Grid) return .{ .x = 0, .y = 0, .w = host.window_w, .h = host.window_h };
     if (host.grid_cols == 0 or !tileFitsBox(host, host.focused_session)) return null;
     const tile = host.lines.tileRect(host.focused_session);
-    const border = dpi.scale(renderer_mod.grid_border_thickness, host.ui_scale);
+    const border = dpi.scale(pane_frame.side_pt, host.ui_scale);
     return .{
         .x = tile.x + border,
         .y = tile.y + border,
@@ -201,7 +201,7 @@ pub fn dockArea(host: *const types.UiHost) ?Rect {
 /// room for it.
 fn tileFitsBox(host: *const types.UiHost, i: usize) bool {
     const tile = host.lines.tileRect(i);
-    const border = dpi.scale(renderer_mod.grid_border_thickness, host.ui_scale);
+    const border = dpi.scale(pane_frame.side_pt, host.ui_scale);
     return tile.w - border * 2 > 0 and
         tile.h - border * 2 >= dpi.scale(min_height_pt, host.ui_scale) * 3;
 }
@@ -243,26 +243,26 @@ pub fn boxTop(term_bottom: c_int, term_h: c_int, docked_y: c_int, ui_scale: f32)
 /// Grid tile `i`'s box (`h` tall) under its terminal's last row.
 pub fn tileBoxRect(host: *const types.UiHost, i: usize, h: c_int) Rect {
     var r = tileStrip(host, i, h);
-    const top = host.lines.tileRect(i).y;
-    const pad = dpi.scale(renderer_mod.terminal_padding, host.ui_scale);
+    const tile = host.lines.tileRect(i);
+    const top = tile.y + pane_frame.headOf(tile.h, host.grid_font.cell_h, host.ui_scale).height();
     const term_h = host.sessions[i].term_h_px;
-    r.y = boxTop(top + pad + term_h, term_h, r.y, host.ui_scale);
+    r.y = boxTop(top + term_h, term_h, r.y, host.ui_scale);
     return r;
 }
 
 /// The docked `box` moved up under the focused terminal's last row.
 pub fn placeBox(host: *const types.UiHost, box: Rect) Rect {
     if (host.view_mode == .Grid) return tileBoxRect(host, host.focused_session, box.h);
-    const pad = dpi.scale(renderer_mod.terminal_padding, host.ui_scale);
+    const top = pane_frame.headOf(host.window_h, host.full_font.cell_h, host.ui_scale).height();
     const term_h = host.sessions[host.focused_session].term_h_px;
     var r = box;
-    r.y = boxTop(pad + term_h, term_h, box.y, host.ui_scale);
+    r.y = boxTop(top + term_h, term_h, box.y, host.ui_scale);
     return r;
 }
 
 /// Bottom strip of grid tile `i` with height `h` (inside the tile border).
 fn tileStrip(host: *const types.UiHost, i: usize, h: c_int) Rect {
-    const border = dpi.scale(renderer_mod.grid_border_thickness, host.ui_scale);
+    const border = dpi.scale(pane_frame.side_pt, host.ui_scale);
     const tile = host.lines.tileRect(i);
     return .{
         .x = tile.x + border,
@@ -288,22 +288,23 @@ pub const Surface = struct {
 /// out as renderer.renderSessionContent draws it). Null when the font isn't
 /// known.
 pub fn surfaceOf(host: *const types.UiHost, i: usize) ?Surface {
-    const pad = dpi.scale(renderer_mod.terminal_padding, host.ui_scale);
     if (host.view_mode != .Grid) {
         const font = host.full_font;
         if (font.cell_w <= 0 or font.cell_h <= 0) return null;
-        return .{ .x = pad, .y = pad, .bottom = host.window_h, .font = font, .cols = host.term_cols, .rows = host.term_rows };
+        const content = pane_frame.contentOf(.{ .x = 0, .y = 0, .w = host.window_w, .h = host.window_h }, font.cell_h, host.ui_scale) orelse return null;
+        return .{ .x = content.x, .y = content.y, .bottom = host.window_h, .font = font, .cols = host.term_cols, .rows = host.term_rows };
     }
     const font = host.grid_font;
     if (font.cell_w <= 0 or font.cell_h <= 0 or host.grid_cols == 0) return null;
     const tile = host.lines.tileRect(i);
+    const content = pane_frame.contentOf(tile, font.cell_h, host.ui_scale) orelse return null;
     return .{
-        .x = tile.x + pad,
-        .y = tile.y + pad,
-        .bottom = tile.y + tile.h - dpi.scale(renderer_mod.grid_border_thickness, host.ui_scale),
+        .x = content.x,
+        .y = content.y,
+        .bottom = tile.y + tile.h - dpi.scale(pane_frame.side_pt, host.ui_scale),
         .font = font,
-        .cols = @divFloor(tile.w - pad * 2, font.cell_w),
-        .rows = @divFloor(tile.h - pad * 2, font.cell_h),
+        .cols = @divFloor(content.w, font.cell_w),
+        .rows = @divFloor(content.h, font.cell_h),
     };
 }
 
@@ -1463,7 +1464,7 @@ test "dockArea is the whole window in full view, the focused tile in the grid" {
     host.view_mode = .Grid;
     host.focused_session = 1;
     const tile = dockArea(&host) orelse return error.TestUnexpectedResult;
-    const border = renderer_mod.grid_border_thickness;
+    const border = pane_frame.side_pt;
     try testing.expectEqual(@as(c_int, 400 + border), tile.x);
     try testing.expectEqual(@as(c_int, 400 - border * 2), tile.w);
     try testing.expectEqual(@as(c_int, 600 - border * 2), tile.h);
@@ -1498,12 +1499,12 @@ test "placeBox puts the box a gap under the terminal's last row" {
         .{ .dead = false, .spawned = true, .claude_live = true },
     };
     var host = testHost(&sessions);
-    const pad = renderer_mod.terminal_padding;
+    const top = pane_frame.headOf(600, 0, 1.0).height(); // no font known yet
 
-    // Full view: one line, `status_gap_pt` under the last row (padding + 500 px).
+    // Full view: one line, `status_gap_pt` under the last row (its top + 500 px).
     const box = composerRect(.{ .x = 0, .y = 0, .w = 800, .h = 600 }, 0, 1.0);
     const full = placeBox(&host, box);
-    try testing.expectEqual(@as(c_int, pad + 500 + status_gap_pt), full.y);
+    try testing.expectEqual(@as(c_int, top + 500 + status_gap_pt), full.y);
     try testing.expectEqual(box.h, full.h);
     try testing.expectEqual(box.w, full.w);
     // Unknown PTY height: left docked. A PTY far behind a resize: at most two lines up.
@@ -1515,9 +1516,9 @@ test "placeBox puts the box a gap under the terminal's last row" {
     // Grid tile 1: same gap under its rows, the tile's full width.
     host.view_mode = .Grid;
     host.focused_session = 1;
-    const border = renderer_mod.grid_border_thickness;
+    const border = pane_frame.side_pt;
     const docked_y = 600 - border - min_height_pt;
-    sessions[1].term_h_px = docked_y - pad - status_gap_pt - 5; // 5 px spare under the box
+    sessions[1].term_h_px = docked_y - top - status_gap_pt - 5; // 5 px spare under the box
     const in_tile = placeBox(&host, box);
     try testing.expectEqual(@as(c_int, docked_y - 5), in_tile.y);
     try testing.expectEqual(@as(c_int, 400 + border), in_tile.x);
@@ -1530,9 +1531,10 @@ test "on Claude's input box: the box covers its text rows and grows upward" {
     host.term_cols = 80;
     host.term_rows = 40;
     host.full_font = .{ .cell_w = 10, .cell_h = 20, .px = 16, .ascent = 15 };
-    const pad = renderer_mod.terminal_padding;
+    const pad = pane_frame.side_pt;
+    const top = pane_frame.headOf(600, 20, 1.0).height();
     const pane = surfaceOf(&host, 0) orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(Surface{ .x = pad, .y = pad, .bottom = 600, .font = host.full_font, .cols = 80, .rows = 40 }, pane);
+    try testing.expectEqual(Surface{ .x = pad, .y = top, .bottom = 600, .font = host.full_font, .cols = 80, .rows = 40 }, pane);
     // Rule on row 30, empty prompt on row 31, rule on row 32.
     const spot = PromptBox{ .top_rule = 30, .first = 31, .last = 31 };
 
@@ -1540,14 +1542,14 @@ test "on Claude's input box: the box covers its text rows and grows upward" {
     try testing.expectEqual(@as(c_int, 1), inlineRows(pane, spot, 0));
     try testing.expectEqual(@as(c_int, 1), inlineRows(pane, spot, 21)); // a pixel of rounding
     const one = inlineRect(pane, spot, 1);
-    try testing.expectEqual(Rect{ .x = pad + 2 * 10, .y = pad + 31 * 20, .w = 78 * 10, .h = 20 }, one);
+    try testing.expectEqual(Rect{ .x = pad + 2 * 10, .y = top + 31 * 20, .w = 78 * 10, .h = 20 }, one);
     try testing.expect(promptLift(pane, spot, one, 0) == null);
 
     // Three lines: same bottom edge, two rows taller, and the rule moves up two.
     try testing.expectEqual(@as(c_int, 3), inlineRows(pane, spot, 60));
     const three = inlineRect(pane, spot, 3);
     try testing.expectEqual(one.y + one.h, three.y + three.h);
-    try testing.expectEqual(@as(c_int, pad + 29 * 20), three.y);
+    try testing.expectEqual(@as(c_int, top + 29 * 20), three.y);
     try testing.expectEqual(types.PromptLift{ .session = 7, .top_rule = 30, .first = 31, .last = 31, .px = 2 * 20 }, promptLift(pane, spot, three, 7).?);
 
     // A long draft stops at 40% of the pane's rows; the rest scrolls.
@@ -1558,14 +1560,14 @@ test "on Claude's input box: the box covers its text rows and grows upward" {
     // Claude's own input already has three rows of text: cover them all.
     const grown = PromptBox{ .top_rule = 28, .first = 29, .last = 31 };
     try testing.expectEqual(@as(c_int, 3), inlineRows(pane, grown, 0));
-    try testing.expectEqual(@as(c_int, pad + 29 * 20), inlineRect(pane, grown, 3).y);
+    try testing.expectEqual(@as(c_int, top + 29 * 20), inlineRect(pane, grown, 3).y);
     try testing.expect(promptLift(pane, grown, inlineRect(pane, grown, 3), 0) == null);
     try testing.expectEqual(@as(c_int, 20), promptLift(pane, grown, inlineRect(pane, grown, 4), 0).?.px);
 
     // An image attached in Claude's input: the box starts right of its token,
     // which moves up with the mark under a taller box.
     const attached = PromptBox{ .top_rule = 30, .first = 31, .last = 31, .lead = 10 };
-    try testing.expectEqual(Rect{ .x = pad + 12 * 10, .y = pad + 31 * 20, .w = 68 * 10, .h = 20 }, inlineRect(pane, attached, 1));
+    try testing.expectEqual(Rect{ .x = pad + 12 * 10, .y = top + 31 * 20, .w = 68 * 10, .h = 20 }, inlineRect(pane, attached, 1));
     try testing.expectEqual(@as(u16, 10), promptLift(pane, attached, inlineRect(pane, attached, 3), 0).?.lead);
 }
 
@@ -1581,27 +1583,28 @@ test "on a grid tile the box sits on that tile's rows, in the grid font" {
     host.grid_rows = 2;
     host.lines = types.GridLines.equal(2, 2, 800, 600);
     host.grid_font = .{ .cell_w = 5, .cell_h = 10, .px = 8, .ascent = 8 };
-    const pad = renderer_mod.terminal_padding;
-    const border = renderer_mod.grid_border_thickness;
+    const pad = pane_frame.side_pt;
+    const top = pane_frame.headOf(300, 10, 1.0).height();
+    const border = pane_frame.side_pt;
 
     // Tile 2 is the second row's first: its rows start a padding in from its
     // corner.
     const tile = surfaceOf(&host, 2) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(c_int, pad), tile.x);
-    try testing.expectEqual(@as(c_int, 300 + pad), tile.y);
+    try testing.expectEqual(@as(c_int, 300 + top), tile.y);
     try testing.expectEqual(@as(c_int, 600 - border), tile.bottom);
     try testing.expectEqual(@divFloor(400 - pad * 2, 5), tile.cols);
-    try testing.expectEqual(@divFloor(300 - pad * 2, 10), tile.rows);
+    try testing.expectEqual(@divFloor(300 - top, 10), tile.rows);
     try testing.expectEqual(host.grid_font, tile.font);
     // Tile 1 is the first row's second.
     try testing.expectEqual(@as(c_int, 400 + pad), surfaceOf(&host, 1).?.x);
 
     const spot = PromptBox{ .top_rule = 20, .first = 21, .last = 21 };
     const box = inlineRect(tile, spot, 2);
-    try testing.expectEqual(Rect{ .x = pad + 2 * 5, .y = 300 + pad + 20 * 10, .w = (tile.cols - 2) * 5, .h = 20 }, box);
+    try testing.expectEqual(Rect{ .x = pad + 2 * 5, .y = 300 + top + 20 * 10, .w = (tile.cols - 2) * 5, .h = 20 }, box);
     try testing.expectEqual(@as(c_int, 10), promptLift(tile, spot, box, 2).?.px);
     const toggle = toggleRect(tile, spot) orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(c_int, 300 + pad + 22 * 10), toggle.y);
+    try testing.expectEqual(@as(c_int, 300 + top + 22 * 10), toggle.y);
     try testing.expectEqual(pad + (tile.cols - 1) * 5, toggle.x + toggle.w);
 
     // Turned off, it slides to the tile's bottom edge and is cut off there,
@@ -1918,10 +1921,11 @@ test "the toggle sits on the rule under Claude's input box, a cell from its righ
     host.term_cols = 80;
     host.term_rows = 40;
     host.full_font = .{ .cell_w = 10, .cell_h = 20, .px = 16, .ascent = 15 };
-    const pad = renderer_mod.terminal_padding;
+    const pad = pane_frame.side_pt;
+    const top = pane_frame.headOf(600, 20, 1.0).height();
     var pane = surfaceOf(&host, 0) orelse return error.TestUnexpectedResult;
     const rect = toggleRect(pane, .{ .top_rule = 30, .first = 31, .last = 31 }) orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(c_int, pad + 32 * 20), rect.y);
+    try testing.expectEqual(@as(c_int, top + 32 * 20), rect.y);
     try testing.expectEqual(@as(c_int, 20), rect.h);
     try testing.expectEqual(@as(c_int, pad + 79 * 10), rect.x + rect.w); // the last column stays rule
     try testing.expectEqual(toggle_cells * 10, rect.w);

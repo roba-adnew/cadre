@@ -12,6 +12,7 @@ const VoicePillComponent = @import("voice_pill.zig").VoicePillComponent;
 const expanding_overlay = @import("expanding_overlay.zig");
 const ExpandingOverlay = expanding_overlay.ExpandingOverlay;
 const geom = @import("../../geom.zig");
+const pane_frame = @import("../../render/pane_frame.zig");
 const dpi = @import("../../dpi.zig");
 const easing = @import("../../anim/easing.zig");
 const primitives = @import("../../gfx/primitives.zig");
@@ -25,6 +26,8 @@ const pill_gap = expanding_overlay.pill_gap;
 // The tray icon: half a pill, set in from the corner.
 const tray_margin: c_int = 12;
 const tray_size: c_int = 20;
+/// Clear of the name bar and the state box at its right end.
+const tray_top: c_int = pane_frame.bar_max_pt + 4;
 // The live pane's orange in the app icon (Cadre Dispatch's accent).
 const live_pane = c.SDL_Color{ .r = 0xFF, .g = 0xA6, .b = 0x2B, .a = 255 };
 const reveal_duration_ms: i64 = 180;
@@ -116,7 +119,7 @@ pub const PillGroupComponent = struct {
     fn trayRect(host: *const types.UiHost) geom.Rect {
         const m = dpi.scale(tray_margin, host.ui_scale);
         const sz = dpi.scale(tray_size, host.ui_scale);
-        return .{ .x = host.window_w - m - sz, .y = m, .w = sz, .h = sz };
+        return .{ .x = host.window_w - m - sz, .y = dpi.scale(tray_top, host.ui_scale), .w = sz, .h = sz };
     }
 
     /// The icon plus the gap between it and the window's corner, so a pointer
@@ -468,7 +471,7 @@ test "the gap between the tray icon and the window's corner counts as the tray" 
     };
     const icon = PillGroupComponent.trayRect(&host);
     try std.testing.expectEqual(@as(c_int, tray_size), icon.w); // the size is unchanged
-    try std.testing.expectEqual(@as(c_int, tray_margin), icon.y);
+    try std.testing.expectEqual(@as(c_int, tray_top), icon.y);
     try std.testing.expectEqual(@as(c_int, 1200 - tray_margin), icon.x + icon.w);
     const hit = PillGroupComponent.trayHitRect(&host);
     try std.testing.expect(geom.containsPoint(hit, 1199, 0)); // the very corner
