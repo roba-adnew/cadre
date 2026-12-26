@@ -7,12 +7,16 @@ const geom = @import("../../geom.zig");
 const dpi = @import("../../dpi.zig");
 const primitives = @import("../../gfx/primitives.zig");
 const search_utils = @import("search_utils.zig");
+const scrollbar = @import("scrollbar.zig");
+const grid_layout = @import("../../app/grid_layout.zig");
 const FirstFrameGuard = @import("../first_frame_guard.zig").FirstFrameGuard;
 
 const log = std.log.scoped(.hidden_switcher);
 
-/// Plenty for any realistic number of hidden terminals (grid caps well below this).
-const max_entries = 64;
+/// Every terminal a window can hold, so none is ever left off the list.
+const max_entries = grid_layout.max_terminals;
+/// Points the list moves per wheel step, like the fullscreen overlays.
+const scroll_speed: c_int = 40;
 /// Filter query cap. Folder-name searches never need more; bytes past this are dropped.
 const query_cap = 128;
 
@@ -28,6 +32,9 @@ pub const HiddenSwitcherComponent = struct {
     selected: usize = 0,
     query_buf: [query_cap]u8 = undefined,
     query_len: usize = 0,
+    /// How far the list is scrolled, in pixels. computeLayout clamps it.
+    scroll: f32 = 0,
+    bar: scrollbar.State = .{},
     first_frame: FirstFrameGuard = .{},
 
     pub const vtable = component.UiComponent.VTable{
@@ -45,6 +52,7 @@ pub const HiddenSwitcherComponent = struct {
         self.open = true;
         self.selected = 0;
         self.query_len = 0;
+        self.scroll = 0;
         self.first_frame.markTransition();
     }
 
@@ -59,6 +67,7 @@ pub const HiddenSwitcherComponent = struct {
         self.open = false;
         self.selected = 0;
         self.query_len = 0;
+        self.bar.deinit(); // its textures; it is drawn afresh on the next open
         // Force one frame so the scene under the modal redraws cleanly.
         self.first_frame.markTransition();
     }
@@ -69,6 +78,7 @@ pub const HiddenSwitcherComponent = struct {
         @memcpy(self.query_buf[self.query_len .. self.query_len + take], text[0..take]);
         self.query_len += take;
         self.selected = 0;
+        self.scroll = 0;
     }
 
     fn backspaceQuery(self: *HiddenSwitcherComponent) void {
@@ -78,6 +88,7 @@ pub const HiddenSwitcherComponent = struct {
         while (i > 0 and (self.query_buf[i] & 0xC0) == 0x80) i -= 1;
         self.query_len = i;
         self.selected = 0;
+        self.scroll = 0;
     }
 
     fn basenameOf(info: types.SessionUiInfo) []const u8 {
@@ -141,11 +152,13 @@ pub const HiddenSwitcherComponent = struct {
     /// Modal geometry, shared by render() and mouse hit-testing so clicks land on
     /// exactly what's drawn. `row_y` is each row's top: a repo's heading sits
     /// above its first row, so rows aren't evenly spaced. Headings start at
-    /// `pad`, rows' names at `name_x`.
-    const Layout = struct { modal: geom.Rect, pad: c_int, gap: c_int, title_h: c_int, search_h: c_int, row_h: c_int, radius: c_int, rows_y0: c_int, close_w: c_int, name_x: c_int, row_y: [max_entries]c_int };
+    /// `pad`, rows' names at `name_x`. The modal is never taller than the
+    /// window: `list` is the part of it rows show in, and a longer list
+    /// scrolls there (`row_y` is where rows lie once scrolled).
+    const Layout = struct { modal: geom.Rect, pad: c_int, gap: c_int, title_h: c_int, search_h: c_int, row_h: c_int, radius: c_int, list: geom.Rect, metrics: scrollbar.Metrics, bar: ?scrollbar.Layout, close_w: c_int, name_x: c_int, row_y: [max_entries]c_int };
 
     /// `entries` are the filtered rows, as collectHidden returns them.
-    fn computeLayout(host: *const types.UiHost, entries: []const usize) Layout {
+    fn computeLayout(host: *const types.UiHost, entries: []const usize, scroll: f32) Layout {
         const s = host.ui_scale;
         const pad = dpi.scale(16, s);
         const row_h = dpi.scale(34, s);
@@ -165,11 +178,17 @@ pub const HiddenSwitcherComponent = struct {
         if (entries.len == 0) list_h = row_h; // one row reserved for "no matches"
 
         const modal_w = @min(dpi.scale(460, s), host.window_w - dpi.scale(80, s));
-        const modal_h = pad + title_h + gap + search_h + gap + list_h + pad;
+        const margin = dpi.scale(24, s);
+        const chrome_h = pad + title_h + gap + search_h + gap + pad;
+        const view_h = @min(list_h, @max(row_h, host.window_h - margin * 2 - chrome_h));
+        const modal_h = chrome_h + view_h;
         const modal_x = @divFloor(host.window_w - modal_w, 2);
-        const modal_y = @divFloor(host.window_h - modal_h, 3); // upper third reads better than dead-center
-        const rows_y0 = modal_y + pad + title_h + gap + search_h + gap;
-        for (row_y[0..entries.len]) |*y| y.* += rows_y0;
+        // Upper third reads better than dead-center; the top always shows.
+        const modal_y = @max(margin, @divFloor(host.window_h - modal_h, 3));
+        const list = geom.Rect{ .x = modal_x, .y = modal_y + chrome_h - pad, .w = modal_w, .h = view_h };
+        const metrics = scrollbar.Metrics.init(@floatFromInt(list_h), scroll, @floatFromInt(view_h));
+        const scrolled: c_int = @intFromFloat(@round(metrics.offset));
+        for (row_y[0..entries.len]) |*y| y.* += list.y - scrolled;
         return .{
             .modal = .{ .x = modal_x, .y = modal_y, .w = modal_w, .h = modal_h },
             .pad = pad,
@@ -178,7 +197,9 @@ pub const HiddenSwitcherComponent = struct {
             .search_h = search_h,
             .row_h = row_h,
             .radius = dpi.scale(10, s),
-            .rows_y0 = rows_y0,
+            .list = list,
+            .metrics = metrics,
+            .bar = scrollbar.computeLayout(list, s, metrics),
             .close_w = dpi.scale(24, s),
             .name_x = modal_x + pad + dpi.scale(16, s),
             .row_y = row_y,
@@ -196,13 +217,42 @@ pub const HiddenSwitcherComponent = struct {
     }
 
     /// Which filtered row is under (x, y), or null if not over a row (a heading isn't one).
-    fn rowAt(host: *const types.UiHost, entries: []const usize, x: c_int, y: c_int) ?usize {
-        const l = computeLayout(host, entries);
-        if (x < l.modal.x or x > l.modal.x + l.modal.w) return null;
+    fn rowAt(l: Layout, entries: []const usize, x: c_int, y: c_int) ?usize {
+        if (!geom.containsPoint(l.list, x, y)) return null;
         for (l.row_y[0..entries.len], 0..) |row_y, row| {
             if (y >= row_y and y < row_y + l.row_h) return row;
         }
         return null;
+    }
+
+    /// Set the scroll, and keep the selection on a row that shows, so Return
+    /// never opens one that is out of sight.
+    fn scrollTo(self: *HiddenSwitcherComponent, host: *const types.UiHost, entries: []const usize, offset: f32) void {
+        const l = computeLayout(host, entries, offset);
+        self.scroll = l.metrics.offset;
+        if (entries.len == 0) return;
+        var sel = @min(self.selected, entries.len - 1);
+        while (sel + 1 < entries.len and l.row_y[sel] < l.list.y) sel += 1;
+        while (sel > 0 and l.row_y[sel] + l.row_h > l.list.y + l.list.h) sel -= 1;
+        self.selected = sel;
+    }
+
+    /// Scroll just enough to show row `row` whole, and its repo's heading with it.
+    fn scrollToRow(self: *HiddenSwitcherComponent, host: *const types.UiHost, entries: []const usize, row: usize) void {
+        const l = computeLayout(host, entries, self.scroll);
+        const bottom = l.row_y[row] + l.row_h;
+        const top = if (row == 0)
+            l.list.y - @as(c_int, @intFromFloat(@round(l.metrics.offset)))
+        else if (startsGroup(host.sessions, entries, row))
+            l.row_y[row - 1] + l.row_h
+        else
+            l.row_y[row];
+        self.scroll = l.metrics.offset;
+        if (top < l.list.y) {
+            self.scroll -= @floatFromInt(l.list.y - top);
+        } else if (bottom > l.list.y + l.list.h) {
+            self.scroll += @floatFromInt(bottom - l.list.y - l.list.h);
+        }
     }
 
     fn handleEvent(ptr: *anyopaque, host: *const types.UiHost, event: *const c.SDL_Event, out: *types.UiActionQueue) bool {
@@ -224,8 +274,30 @@ pub const HiddenSwitcherComponent = struct {
                 if (!self.open) return false;
                 var buf: [max_entries]usize = undefined;
                 const n = collectHidden(host.sessions, self.query(), &buf);
-                if (rowAt(host, buf[0..n], @intFromFloat(event.motion.x), @intFromFloat(event.motion.y))) |row| {
-                    self.selected = row;
+                const mx: c_int = @intFromFloat(event.motion.x);
+                const my: c_int = @intFromFloat(event.motion.y);
+                const l = computeLayout(host, buf[0..n], self.scroll);
+                if (self.bar.dragging) {
+                    if (l.bar) |bar| self.scrollTo(host, buf[0..n], scrollbar.offsetForDrag(&self.bar, bar, l.metrics, my));
+                    return true;
+                }
+                const over_bar = if (l.bar) |bar| scrollbar.hitTest(bar, mx, my) != .none else false;
+                self.bar.setHovered(over_bar, host.now_ms);
+                if (over_bar) return true;
+                if (rowAt(l, buf[0..n], mx, my)) |row| self.selected = row;
+                return true;
+            },
+            c.SDL_EVENT_MOUSE_WHEEL => {
+                if (!self.open) return false;
+                var buf: [max_entries]usize = undefined;
+                const n = collectHidden(host.sessions, self.query(), &buf);
+                const step: f32 = @floatFromInt(dpi.scale(scroll_speed, host.ui_scale));
+                const before = computeLayout(host, buf[0..n], self.scroll);
+                self.scrollTo(host, buf[0..n], before.metrics.offset - event.wheel.y * step);
+                // The row now under the pointer is the selected one, as when hovering.
+                if (host.mouse_has_position) {
+                    const l = computeLayout(host, buf[0..n], self.scroll);
+                    if (rowAt(l, buf[0..n], host.mouse_x, host.mouse_y)) |row| self.selected = row;
                 }
                 return true;
             },
@@ -235,8 +307,15 @@ pub const HiddenSwitcherComponent = struct {
                 const my: c_int = @intFromFloat(event.button.y);
                 var buf: [max_entries]usize = undefined;
                 const n = collectHidden(host.sessions, self.query(), &buf);
-                if (rowAt(host, buf[0..n], mx, my)) |row| {
-                    if (geom.containsPoint(closeRect(computeLayout(host, buf[0..n]), row), mx, my)) {
+                const l = computeLayout(host, buf[0..n], self.scroll);
+                if (l.bar) |bar| {
+                    const hit = scrollbar.hitTest(bar, mx, my);
+                    if (hit == .track) self.scrollTo(host, buf[0..n], scrollbar.offsetForTrackClick(bar, l.metrics, my));
+                    if (hit == .thumb) self.bar.beginDrag(bar, my, host.now_ms);
+                    if (hit != .none) return true;
+                }
+                if (rowAt(l, buf[0..n], mx, my)) |row| {
+                    if (geom.containsPoint(closeRect(l, row), mx, my)) {
                         // Stay open so several can be closed in a row; render
                         // auto-dismisses once nothing is hidden.
                         out.append(.{ .CloseHiddenTerminal = buf[row] }) catch |err| {
@@ -248,12 +327,15 @@ pub const HiddenSwitcherComponent = struct {
                         log.warn("failed to queue reveal action: {}", .{err});
                     };
                     self.close();
-                } else if (!geom.containsPoint(computeLayout(host, buf[0..n]).modal, mx, my)) {
+                } else if (!geom.containsPoint(l.modal, mx, my)) {
                     self.close(); // click on the dim backdrop dismisses
                 }
                 return true;
             },
-            c.SDL_EVENT_MOUSE_BUTTON_UP, c.SDL_EVENT_MOUSE_WHEEL => return self.open,
+            c.SDL_EVENT_MOUSE_BUTTON_UP => {
+                self.bar.endDrag(host.now_ms);
+                return self.open;
+            },
             else => {},
         }
 
@@ -289,9 +371,11 @@ pub const HiddenSwitcherComponent = struct {
             c.SDLK_BACKSPACE => self.backspaceQuery(),
             c.SDLK_UP => if (n > 0) {
                 self.selected = if (sel == 0) n - 1 else sel - 1;
+                self.scrollToRow(host, buf[0..n], self.selected);
             },
             c.SDLK_DOWN => if (n > 0) {
                 self.selected = if (sel + 1 >= n) 0 else sel + 1;
+                self.scrollToRow(host, buf[0..n], self.selected);
             },
             c.SDLK_RETURN, c.SDLK_KP_ENTER => if (n > 0) {
                 out.append(.{ .RevealHiddenTerminal = buf[sel] }) catch |err| {
@@ -360,7 +444,7 @@ pub const HiddenSwitcherComponent = struct {
         const total = if (self.query_len == 0) n else types.hiddenCount(host.sessions);
         if (total == 0) {
             // Nothing is hidden anymore (e.g. revealed elsewhere); dismiss.
-            self.open = false;
+            self.close();
             return;
         }
         const sel = if (n == 0) 0 else @min(self.selected, n - 1);
@@ -368,7 +452,7 @@ pub const HiddenSwitcherComponent = struct {
         const theme = host.theme;
         const ui_scale = host.ui_scale;
 
-        const l = computeLayout(host, buf[0..n]);
+        const l = computeLayout(host, buf[0..n], self.scroll);
         const modal = l.modal;
         const modal_x = modal.x;
         const modal_y = modal.y;
@@ -379,7 +463,6 @@ pub const HiddenSwitcherComponent = struct {
         const search_h = l.search_h;
         const row_h = l.row_h;
         const radius = l.radius;
-        const rows_y0 = l.rows_y0;
 
         // Dim the scene behind the modal.
         _ = c.SDL_SetRenderDrawBlendMode(renderer, c.SDL_BLENDMODE_BLEND);
@@ -428,18 +511,24 @@ pub const HiddenSwitcherComponent = struct {
         const heading_fonts = font_cache.get(dpi.scale(13, ui_scale)) catch return;
 
         if (n == 0) {
-            drawText(self.allocator, renderer, row_fonts.regular, "No matches", theme.foreground, modal_x + pad + gap, rows_y0 + @divFloor(row_h, 2));
+            drawText(self.allocator, renderer, row_fonts.regular, "No matches", theme.foreground, modal_x + pad + gap, l.list.y + @divFloor(row_h, 2));
             return;
         }
 
         // Names stop short of the status column instead of running under it.
         const status_right = modal_x + modal_w - pad - l.close_w - gap;
-        const name_clip = c.SDL_Rect{ .x = l.name_x, .y = modal_y, .w = status_right - dpi.scale(112, ui_scale) - l.name_x, .h = modal.h };
+        const name_clip = c.SDL_Rect{ .x = l.name_x, .y = l.list.y, .w = status_right - dpi.scale(112, ui_scale) - l.name_x, .h = l.list.h };
+        // Rows scrolled partly out are cut at the list's edge.
+        const list_clip = c.SDL_Rect{ .x = l.list.x, .y = l.list.y, .w = l.list.w, .h = l.list.h };
+        _ = c.SDL_SetRenderClipRect(renderer, &list_clip);
+        defer _ = c.SDL_SetRenderClipRect(renderer, null);
 
         for (0..n) |i| {
             const info = host.sessions[buf[i]];
             const row_y = l.row_y[i];
             const row_center = row_y + @divFloor(row_h, 2);
+            // Out of view, its heading (just above it) included.
+            if (row_y + row_h <= l.list.y or row_y - dpi.scale(30, ui_scale) >= l.list.y + l.list.h) continue;
 
             // The repo's name, small and orange, sitting just above its first row.
             if (startsGroup(host.sessions, buf[0..n], i)) {
@@ -447,14 +536,14 @@ pub const HiddenSwitcherComponent = struct {
             }
 
             if (i == sel) {
-                const hl = geom.Rect{ .x = modal_x + gap, .y = row_y, .w = modal_w - 2 * gap, .h = row_h };
+                const hl = geom.Rect{ .x = modal_x + gap, .y = row_y, .w = modal_w - gap - (if (l.bar == null) gap else pad), .h = row_h };
                 _ = c.SDL_SetRenderDrawColor(renderer, theme.accent.r, theme.accent.g, theme.accent.b, 60);
                 primitives.fillRoundedRect(renderer, hl, dpi.scale(6, ui_scale));
             }
 
             _ = c.SDL_SetRenderClipRect(renderer, &name_clip);
             drawText(self.allocator, renderer, row_fonts.regular, rowName(info), theme.foreground, l.name_x, row_center);
-            _ = c.SDL_SetRenderClipRect(renderer, null);
+            _ = c.SDL_SetRenderClipRect(renderer, &list_clip);
 
             var label_buf: [48]u8 = undefined;
             const marker = statusMarker(info);
@@ -475,6 +564,14 @@ pub const HiddenSwitcherComponent = struct {
                 drawTextCentered(self.allocator, renderer, row_fonts.regular, "\u{00D7}", x_color, xr.x + @divFloor(xr.w, 2), row_center);
             }
         }
+
+        // Stays up while there is more to see: it is what says the list goes on.
+        if (l.bar) |bar| {
+            self.bar.noteActivity(host.now_ms);
+            self.bar.update(host.now_ms);
+            scrollbar.render(renderer, bar, theme, &self.bar);
+            self.bar.markDrawn();
+        } else self.bar.hideNow();
     }
 
     /// Modal: covers the whole window while open, so the composer's native box
@@ -596,14 +693,14 @@ test "hidden terminals are grouped by repo, then by name, with a heading per rep
     // A heading takes room above its repo's first row and is not itself a row.
     const theme = colors.Theme.default();
     const host = testHost(&sessions, &theme);
-    const l = HiddenSwitcherComponent.computeLayout(&host, buf[0..n]);
-    try std.testing.expect(l.row_y[0] > l.rows_y0);
+    const l = HiddenSwitcherComponent.computeLayout(&host, buf[0..n], 0);
+    try std.testing.expect(l.row_y[0] > l.list.y);
     try std.testing.expect(l.row_y[1] > l.row_y[0] + l.row_h);
     try std.testing.expectEqual(l.row_y[2] + l.row_h, l.row_y[3]); // same repo: rows touch
     try std.testing.expectEqual(l.row_y[4] + l.row_h + l.pad, l.modal.y + l.modal.h);
     const x = l.modal.x + l.pad;
-    try std.testing.expectEqual(@as(?usize, 1), HiddenSwitcherComponent.rowAt(&host, buf[0..n], x, l.row_y[1] + 1));
-    try std.testing.expectEqual(@as(?usize, null), HiddenSwitcherComponent.rowAt(&host, buf[0..n], x, l.row_y[1] - 1));
+    try std.testing.expectEqual(@as(?usize, 1), HiddenSwitcherComponent.rowAt(l, buf[0..n], x, l.row_y[1] + 1));
+    try std.testing.expectEqual(@as(?usize, null), HiddenSwitcherComponent.rowAt(l, buf[0..n], x, l.row_y[1] - 1));
 
     // Filtering drops a repo's heading with its rows.
     const m = HiddenSwitcherComponent.collectHidden(&sessions, "kimoyo", &buf);
@@ -695,7 +792,7 @@ test "closeRect sits inside its row at the right edge" {
     const host = testHost(&test_sessions, &theme);
     var buf: [max_entries]usize = undefined;
     const entries = buf[0..HiddenSwitcherComponent.collectHidden(&test_sessions, "", &buf)];
-    const l = HiddenSwitcherComponent.computeLayout(&host, entries);
+    const l = HiddenSwitcherComponent.computeLayout(&host, entries, 0);
     const r1 = HiddenSwitcherComponent.closeRect(l, 1);
     const row1_y = l.row_y[1];
     try std.testing.expect(r1.y >= row1_y and r1.y + r1.h <= row1_y + l.row_h);
@@ -703,7 +800,84 @@ test "closeRect sits inside its row at the right edge" {
     // The X's center is a row hit AND a close hit; the row's left edge is a row hit only.
     const cx = r1.x + @divFloor(r1.w, 2);
     const cy = r1.y + @divFloor(r1.h, 2);
-    try std.testing.expectEqual(@as(?usize, 1), HiddenSwitcherComponent.rowAt(&host, entries, cx, cy));
+    try std.testing.expectEqual(@as(?usize, 1), HiddenSwitcherComponent.rowAt(l, entries, cx, cy));
     try std.testing.expect(geom.containsPoint(r1, cx, cy));
     try std.testing.expect(!geom.containsPoint(r1, l.modal.x + l.pad, cy));
+}
+
+test "a list taller than the window stays on screen and scrolls to every row" {
+    var sessions: [40]types.SessionUiInfo = undefined;
+    const repos = [_][]const u8{ "cacha", "cadre", "kimoyo", "tecla" };
+    for (&sessions, 0..) |*info, i| info.* = .{ .dead = false, .spawned = true, .hidden = true, .cwd_basename = repos[i / 10] };
+    const theme = colors.Theme.default();
+    var host = testHost(&sessions, &theme);
+    var actions = types.UiActionQueue.init(std.testing.allocator);
+    defer actions.deinit();
+    var sw = HiddenSwitcherComponent{ .allocator = std.testing.allocator };
+    sw.toggle();
+
+    var buf: [max_entries]usize = undefined;
+    const entries = buf[0..HiddenSwitcherComponent.collectHidden(&sessions, "", &buf)];
+    const shown = struct {
+        fn f(l: HiddenSwitcherComponent.Layout, row: usize) bool {
+            return l.row_y[row] >= l.list.y and l.row_y[row] + l.row_h <= l.list.y + l.list.h;
+        }
+    }.f;
+    const top = HiddenSwitcherComponent.computeLayout(&host, entries, sw.scroll);
+    try std.testing.expect(top.modal.y > 0 and top.modal.y + top.modal.h < host.window_h);
+    try std.testing.expect(top.bar != null);
+    try std.testing.expect(shown(top, 0) and !shown(top, 39));
+    // A row below the fold can't be clicked through the modal's edge.
+    const x = top.modal.x + top.pad;
+    try std.testing.expectEqual(@as(?usize, null), HiddenSwitcherComponent.rowAt(top, entries, x, top.row_y[39] + 1));
+
+    // Down shows each row in turn, then wraps to the top with its heading.
+    var key = std.mem.zeroes(c.SDL_Event);
+    key.type = c.SDL_EVENT_KEY_DOWN;
+    key.key.key = c.SDLK_DOWN;
+    for (1..40) |row| {
+        try std.testing.expect(HiddenSwitcherComponent.handleEvent(&sw, &host, &key, &actions));
+        try std.testing.expectEqual(row, sw.selected);
+        try std.testing.expect(shown(HiddenSwitcherComponent.computeLayout(&host, entries, sw.scroll), row));
+    }
+    _ = HiddenSwitcherComponent.handleEvent(&sw, &host, &key, &actions);
+    try std.testing.expectEqual(@as(f32, 0), sw.scroll);
+
+    // The wheel reaches the last row, stops there, and selects what is under the pointer.
+    host.mouse_has_position = true;
+    host.mouse_x = x;
+    host.mouse_y = top.list.y + top.list.h - 2;
+    var wheel = std.mem.zeroes(c.SDL_Event);
+    wheel.type = c.SDL_EVENT_MOUSE_WHEEL;
+    wheel.wheel.y = -500;
+    _ = HiddenSwitcherComponent.handleEvent(&sw, &host, &wheel, &actions);
+    try std.testing.expect(shown(HiddenSwitcherComponent.computeLayout(&host, entries, sw.scroll), 39));
+    try std.testing.expectEqual(@as(usize, 39), sw.selected);
+
+    // With the pointer off the list, the selection still stays on a row that shows.
+    host.mouse_x = 0;
+    wheel.wheel.y = 5;
+    _ = HiddenSwitcherComponent.handleEvent(&sw, &host, &wheel, &actions);
+    try std.testing.expect(sw.selected < 39);
+    try std.testing.expect(shown(HiddenSwitcherComponent.computeLayout(&host, entries, sw.scroll), sw.selected));
+
+    // The bar's thumb drags the list back to the top.
+    const low = HiddenSwitcherComponent.computeLayout(&host, entries, sw.scroll).bar.?.thumb_rect;
+    var press = std.mem.zeroes(c.SDL_Event);
+    press.type = c.SDL_EVENT_MOUSE_BUTTON_DOWN;
+    press.button.x = @floatFromInt(low.x + 2);
+    press.button.y = @floatFromInt(low.y + 2);
+    _ = HiddenSwitcherComponent.handleEvent(&sw, &host, &press, &actions);
+    var move = std.mem.zeroes(c.SDL_Event);
+    move.type = c.SDL_EVENT_MOUSE_MOTION;
+    _ = HiddenSwitcherComponent.handleEvent(&sw, &host, &move, &actions);
+    try std.testing.expectEqual(@as(f32, 0), sw.scroll);
+    try std.testing.expect(sw.open);
+    press.type = c.SDL_EVENT_MOUSE_BUTTON_UP;
+    _ = HiddenSwitcherComponent.handleEvent(&sw, &host, &press, &actions);
+    try std.testing.expect(!sw.bar.dragging);
+
+    // Typing a filter starts from the top again.
+    sw.appendQuery("tecla");
+    try std.testing.expectEqual(@as(f32, 0), sw.scroll);
 }
