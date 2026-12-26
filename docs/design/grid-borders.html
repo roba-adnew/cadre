@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en" data-doc="page" data-design>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cadre grid borders</title>
+<!-- od-theme: light/dark toggle, top right; the choice is shared with every doc (localStorage['analysis-theme']). Keep this block. -->
+<style>
+  #theme-btn { position: fixed; top: 10px; right: 10px; z-index: 10; cursor: pointer; width: 32px; height: 32px; padding: 0;
+    display: grid; place-items: center; border: 0; border-radius: 6px; background: none; color: var(--dim);
+    font: 18px/1 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+  #theme-btn:hover, #theme-btn:focus-visible { color: var(--text); }
+  #theme-btn:focus-visible { outline: 2px solid var(--dim); outline-offset: 1px; }
+  /* Sunrise / sunset: light rises from the bottom, dark comes down from the top, behind a soft edge. */
+  :root[data-sweep]::view-transition-old(root) { animation: none; }
+  :root[data-sweep]::view-transition-new(root) { animation: .8s ease-in-out both; mix-blend-mode: normal; mask-size: 100% 300%; mask-repeat: no-repeat; }
+  :root[data-sweep="rise"]::view-transition-new(root) { animation-name: od-rise; mask-image: linear-gradient(to top, #000 48%, transparent 52%); }
+  :root[data-sweep="set"]::view-transition-new(root) { animation-name: od-set; mask-image: linear-gradient(to bottom, #000 48%, transparent 52%); }
+  @keyframes od-rise { from { mask-position: 0 0; } to { mask-position: 0 100%; } }
+  @keyframes od-set { from { mask-position: 0 100%; } to { mask-position: 0 0; } }
+</style>
+<script>
+(() => {
+  const root = document.documentElement;
+  let t; try { t = localStorage.getItem('analysis-theme'); } catch (e) {}
+  root.dataset.theme = t === 'light' || t === 'dark' ? t : matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  addEventListener('DOMContentLoaded', () => {
+    const b = Object.assign(document.createElement('button'), { id: 'theme-btn', type: 'button' });
+    const label = () => { const dark = root.dataset.theme === 'dark';
+      b.textContent = dark ? '☀' : '☾'; b.title = dark ? 'Switch to light theme' : 'Switch to dark theme'; b.setAttribute('aria-label', b.title); };
+    b.addEventListener('click', () => {
+      const next = root.dataset.theme === 'dark' ? 'light' : 'dark';
+      const flip = () => { root.dataset.theme = next; try { localStorage.setItem('analysis-theme', next); } catch (e) {} label(); };
+      if (!document.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) return flip();
+      root.dataset.sweep = next === 'light' ? 'rise' : 'set';
+      document.startViewTransition(flip).finished.finally(() => delete root.dataset.sweep);
+    });
+    label(); document.body.append(b);
+  });
+})();
+</script>
+<!-- /od-theme -->
+<style>
+  :root { color-scheme: dark; --bg: #262624; --text: #e2d6c0; --dim: #a39c8e; --line: #40403e; --panel: #2e2e2c; }
+  :root[data-theme="light"] { color-scheme: light; --bg: #faf7f1; --text: #262420; --dim: #6d6659; --line: #e0d8c6; --panel: #f2ede1; }
+  body { margin: 0; padding: 32px 24px 64px; background: var(--bg); color: var(--text); font: 15px/1.4 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+  h1 { font-size: 26px; margin: 0 0 8px; padding-right: 40px; } /* room for the theme button */
+  h2 { font-size: 19px; margin: 0 0 4px; }
+  h3 { font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--dim); margin: 20px 0 8px; font-weight: 600; }
+  /* One section per design: art on the left, its controls on the right, side by side and in view while scrolling. */
+  .sec { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 32px; align-items: start; padding: 28px 0; border-top: 1px solid var(--line); }
+  .ctl { position: sticky; top: 52px; max-height: calc(100vh - 68px); overflow-y: auto; box-sizing: border-box; display: grid; gap: 12px;
+    align-content: start; padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
+  details.ctl > summary { cursor: pointer; font-size: 13px; color: var(--dim); }
+  details.ctl[open] > summary { margin-bottom: 4px; }
+  .ctl-body { display: grid; gap: 12px; }
+  .ctl label { display: grid; grid-template-columns: 1fr auto; gap: 4px; font-size: 13px; color: var(--dim); }
+  .ctl label output { color: var(--text); font-variant-numeric: tabular-nums; }
+  .ctl input[type="range"] { grid-column: 1 / -1; width: 100%; accent-color: #E34234; }
+  .ctl label.chk { display: flex; gap: 6px; align-items: center; color: var(--text); margin-top: -4px; }
+  .ctl input:disabled { opacity: .4; }
+  .ctl h3 { margin: 6px 0 0; }
+  .versions, .design-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .ctl button { font: 12px/1 -apple-system, BlinkMacSystemFont, sans-serif; padding: 6px 10px; border-radius: 999px; border: 1px solid var(--line);
+    background: none; color: var(--text); cursor: pointer; }
+  .ctl button[aria-pressed="true"] { background: var(--text); color: var(--bg); border-color: var(--text); }
+  .ctl button:disabled { opacity: .4; cursor: default; }
+  .main, .detail { display: block; width: 100%; border: 1px solid var(--line); border-radius: 8px; box-sizing: border-box; }
+  .main { height: auto; aspect-ratio: 1920 / 1022; cursor: zoom-in; }
+  .detail { height: 280px; }
+  .what { margin: 0 0 14px; max-width: 68ch; }
+  .cap { font-size: 12px; color: var(--dim); margin: 12px 0 6px; }
+  .cost { font-size: 13px; color: var(--dim); margin: 10px 0 0; }
+  .scene { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; gap: 8px 20px; padding: 10px 44px 10px 0; background: var(--bg); }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .seg button { font: inherit; font-size: 13px; padding: 6px 12px; border: 0; background: none; color: var(--dim); cursor: pointer; }
+  .seg button[aria-pressed="true"] { background: var(--text); color: var(--bg); }
+  .seg button:focus-visible { outline: 2px solid var(--dim); outline-offset: -3px; }
+  .ctl select { font: inherit; font-size: 13px; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px; grid-column: 1 / -1; }
+  .ctl { top: 60px; max-height: calc(100vh - 76px); }
+  dialog { border: 0; padding: 0; margin: auto; max-width: 100vw; max-height: 100vh; overflow: auto; background: none; }
+  dialog svg { display: block; width: 1920px; height: 1022px; cursor: zoom-out; }
+  dialog::backdrop { background: rgb(0 0 0 / .7); }
+  .tiles { display: flex; flex-wrap: wrap; gap: 14px; align-items: end; }
+  .tile { margin: 0; display: grid; gap: 6px; justify-items: center; font-size: 12px; color: var(--dim); }
+  /* Narrow (the side panel): controls under the art, and the art stays in view at the top while they scroll. */
+  @media (max-width: 760px) {
+    .sec { grid-template-columns: 1fr; gap: 16px; }
+    .scene { position: static; }
+    .detail { height: 200px; }
+    .seg button { padding: 6px 9px; }
+    .ctl { position: static; max-height: none; }
+  }
+  .ui { font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+
+  /* Controls sit on the right when open; closed, only their button stays on the title's line and the examples take the full width. */
+  .sec { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-areas: "head" "ctl" "art"; gap: 0 32px; position: relative; }
+  .head { grid-area: head; padding-right: 110px; }
+  .art { grid-area: art; min-width: 0; }
+  .ctl, details.ctl { grid-area: ctl; position: static; display: block; max-height: none; overflow: visible; padding: 0; border: 0; background: none; }
+  details.ctl > summary { position: absolute; top: 28px; right: 0; list-style: none; padding: 7px 14px; border: 1px solid var(--line); border-radius: 8px; color: var(--text); }
+  details.ctl > summary::-webkit-details-marker { display: none; }
+  details.ctl > summary::after { content: ' ▾'; color: var(--dim); }
+  details.ctl[open] > summary { margin: 0; background: var(--panel); }
+  details.ctl[open] > summary::after { content: ' ▴'; }
+  details.ctl > summary:focus-visible { outline: 2px solid var(--dim); outline-offset: 2px; }
+  .ctl-body { margin-bottom: 14px; max-height: 42vh; overflow-y: auto; box-sizing: border-box; padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
+  @media (min-width: 761px) {
+    .sec:has(> details[open]) { grid-template-columns: minmax(0, 1fr) 300px; grid-template-areas: "head head" "art ctl"; }
+    details.ctl { align-self: stretch; }
+    details.ctl::details-content { height: 100%; } /* full height, so the console can stay put while the page scrolls */
+    .ctl-body { position: sticky; top: 68px; margin-bottom: 0; max-height: calc(100vh - 84px); }
+  }
+</style>
+</head>
+<body>
+<h1>Cadre grid borders</h1>
+<div class="scene">
+  <div class="seg" data-scene="front" role="group" aria-label="Which app is in front"><button type="button" value="front">Using Cadre</button><button type="button" value="back">In another app</button></div>
+  <div class="seg" data-scene="busy" role="group" aria-label="What the agents are doing"><button type="button" value="busy">One done, one needs you</button><button type="button" value="calm">All quiet</button></div>
+  <div class="seg" data-scene="layout" role="group" aria-label="Grid"><button type="button" value="yours">Your grid</button><button type="button" value="ell">L-shaped group</button><button type="button" value="narrow">Narrow tiles</button><button type="button" value="full">Full view</button></div>
+</div>
+
+
+
+
+<section class="sec" id="tabs">
+  <div class="head">
+    <h2>Name bars</h2>
+    <p class="what">As Cadre draws them now. The dimming controls are at the top of Adjust. They apply to every tile except the focused one.</p>
+  </div>
+  <details class="ctl"><summary>Adjust</summary><div class="ctl-body">
+    <h3 style="margin-top: 0">Dimming the other tiles</h3>
+    <label>Dim the text <output></output><input type="range" name="fade" min="0" max="80" step="1" value="45" data-unit="%"></label>
+    <label>Dim the bar <output></output><input type="range" name="dimBar" min="0" max="80" step="1" value="0" data-unit="%"></label>
+    <label>Darken the background <output></output><input type="range" name="dimBg" min="0" max="80" step="1" value="0" data-unit="%"></label>
+    <label class="chk"><input type="checkbox" name="needsBright" checked> Keep a tile that needs you bright</label>
+    <div class="versions">
+      <button data-name="start" data-version='{}'>Now</button>
+      <button data-name="more" data-version='{"fade": 15}'>Light</button>
+      <button data-name="strong" data-version='{"fade": 55, "dimBar": 40, "dimBg": 20}'>Strong</button>
+    </div>
+    <h3>Everything else</h3>
+    <label>Names in the bar<select name="order"><option value="repo" selected>Repo, branch, agent</option><option value="agent">Agent, repo, branch</option></select></label>
+    <label class="chk"><input type="checkbox" name="main"> Say “main” too</label>
+    <label class="chk"><input type="checkbox" name="status" checked> Keep the repo in the status line</label>
+    <label>Bar height, at most <output></output><input type="range" name="barMax" min="18" max="34" step="1" value="22" data-unit="px"></label>
+    <label class="chk"><input type="checkbox" name="free" checked> Shrink the bar before losing a row of text</label>
+    <label>Bar tint <output></output><input type="range" name="tint" min="0" max="60" step="1" value="21" data-unit="%"></label>
+    <label>Text in the bar <output></output><input type="range" name="text" min="10" max="16" step="1" value="13" data-unit="px"></label>
+    <label>Line between tiles <output></output><input type="range" name="div" min="0" max="40" step="1" value="16" data-unit="%"></label>
+    <label>Needs-you tint <output></output><input type="range" name="wash" min="0" max="40" step="1" value="12" data-unit="%"></label>
+    <label>Space beside the text <output></output><input type="range" name="side" min="2" max="28" step="1" value="2" data-unit="px"></label>
+    <label>Gap under the text, at least <output></output><input type="range" name="under" min="0" max="24" step="1" value="6" data-unit="px"></label>
+    <label>Repo colours<select name="pal"><option value="pt" selected>Purple and teal</option><option value="soft">Lavender and sage</option><option value="warm">Pink and teal</option><option value="now">White and teal (before)</option></select></label>
+    <label>When you’re in another app<select name="away"><option value="line" selected>One yellow line around the window</option><option value="dim">Only dim the text</option><option value="now">Yellow on every tile (before)</option></select></label>
+  </div></details>
+  <div class="art">
+    <svg class="main" data-draw="tabs" data-look="full" role="img" aria-label="Name bars: the whole grid"></svg>
+    <p class="cap">The bars at real size</p>
+    <svg class="detail" data-draw="tabs" data-look="detail" role="img" aria-label="Name bars: where tiles meet, at real size"></svg>
+    <p class="cost" data-cost="tabs"></p>
+  </div>
+</section>
+
+<section class="sec" id="blocks">
+  <div class="head">
+    <h2>Blocks</h2>
+    <p class="what">No repo lines. Tiles of the same repo sit on one tinted block, with a dark space between blocks.</p>
+  </div>
+  <details class="ctl"><summary>Adjust</summary><div class="ctl-body">
+    <label>Space between blocks <output></output><input type="range" name="gapT" min="0" max="28" step="1" value="12" data-unit="px"></label>
+    <label>Block tint <output></output><input type="range" name="tint" min="0" max="30" step="1" value="11" data-unit="%"></label>
+    <label>Darkness between blocks <output></output><input type="range" name="gutter" min="0" max="80" step="5" value="40" data-unit="%"></label>
+    <label>Corner <output></output><input type="range" name="corner" min="0" max="24" step="1" value="12" data-unit="px"></label>
+    <label>Line between tiles in a block <output></output><input type="range" name="hair" min="0" max="40" step="1" value="14" data-unit="%"></label>
+    <label>State border, in from the block’s edge <output></output><input type="range" name="stateIn" min="0" max="12" step="1" value="4" data-unit="px"></label>
+    <label>State border <output></output><input type="range" name="stateW" min="1" max="6" step="1" value="2" data-unit="px"></label>
+    <label class="chk"><input type="checkbox" name="focusRepo" checked> Focus border in the repo’s colour</label>
+    <label>Space around text <output></output><input type="range" name="pad" min="8" max="32" step="1" value="18" data-unit="px"></label>
+    <label>Repo colours<select name="pal"><option value="pt" selected>Purple and teal</option><option value="soft">Lavender and sage</option><option value="warm">Pink and teal</option><option value="now">White and teal (before)</option></select></label>
+    <label>When you’re in another app<select name="away"><option value="line" selected>One yellow line around the window</option><option value="dim">Only dim the text</option><option value="now">Yellow on every tile (before)</option></select></label>
+    <h3>Versions</h3>
+    <div class="versions">
+      <button data-name="start" data-version='{}'>Blocks</button>
+      <button data-name="strong" data-version='{"tint": 18}'>More colour</button>
+      <button data-name="edge" data-version='{"tint": 6, "gapT": 8}'>Subtle</button>
+    </div>
+  </div></details>
+  <div class="art">
+    <svg class="main" data-draw="blocks" data-look="full" role="img" aria-label="Blocks: the whole grid"></svg>
+    <p class="cap">Where four tiles meet, at real size</p>
+    <svg class="detail" data-draw="blocks" data-look="detail" role="img" aria-label="Blocks: where tiles meet, at real size"></svg>
+    <p class="cost" data-cost="blocks"></p>
+  </div>
+</section>
+
+
+<dialog id="big"><svg data-look="full"></svg></dialog>
+<script src="lib/design.js"></script>
+<script>
+// Everything is drawn at the real window's size: 1920 x 1022, 8 x 18 px letters, one drawing pixel per screen pixel.
+const W = 1920, H = 1022, CW = 8, CH = 18;
+const THEMES = { // Cadre's own colours, as drawn (src/config.zig, src/render/renderer.zig)
+  dark: { bg: '#262624', fg: '#B5BDC8', dim: '#7d8288', idle: '#1B2230', focus: '#407098', done: '#7AE165', needs: '#D19A66', link: '#61AFEF', red: '#E06C75', ink: '#1d1d1b', gutter: '#000' },
+  light: { bg: '#D6D6D5', fg: '#1A1A1A', dim: '#6E717A', idle: '#BAC2CA', focus: '#2563EB', done: '#008E14', needs: '#735A00', link: '#1E54C8', red: '#C0271B', ink: '#fff', gutter: '#5c5c58' } };
+const YELLOW = '#F9D949';
+const PALS = { dark: { pt: ['#B284FF', '#38D4C8'], soft: ['#B9A6E8', '#9CC4A4'], warm: ['#FF6EB4', '#38D4C8'], now: ['#E1E1E1', '#38D4C8'] },
+  light: { pt: ['#7638D4', '#007A7A'], soft: ['#6D5AA8', '#4C7A57'], warm: ['#D02480', '#007A7A'], now: ['#3C3C3C', '#007A7A'] } };
+const LAYOUTS = { yours: { cols: 3, rows: 2, repos: 'ABCABD' }, ell: { cols: 3, rows: 3, repos: 'ABBAACBDA' }, narrow: { cols: 8, rows: 2, repos: 'AABBBCCDAABBBCCD' }, full: { cols: 1, rows: 1, repos: 'A' } };
+const NAMES = { A: 'orchard', B: 'harbor', C: 'lantern', D: 'pebble' }, AGENTS = ['dev', 'framework', 'research', 'creative', 'planner', 'Compare ways to sort the harvest list', 'ops', 'notes', 'review', 'docs', 'tests', 'intake', 'support', 'billing', 'design', 'data'];
+// The branch or worktree, for the tiles that aren't on main.
+const BRANCHES = { 2: 'new-pricing', 3: 'launch-design', 4: 'faster-search', 7: 'import-from-spreadsheet' };
+const TEXTS = [
+  ['Open', '', '1. **Pass marks:** agree with the five above, or change any?', '2. **Part 3:** start on it while we wait for the run?', '3. **Test B,** the next outdoor run. Steps below.', '', 'Parked: the voice rules, the stop glitch.'],
+  ['The check stays quiet at your usual size. You will only see it on', 'a thin book or a big size.', '', '**Open list:**', '- #1 deploy from commit: live', '- #2 one signer per key: waiting on you', '- #3 live account feed: live', '- #4 review: pushed'],
+  ['Ask me anything about the above, as many rounds as you like, and', 'say "simpler" if any part did not land.', '', 'Sources:', '- ~~Fees and rebates~~', '- ~~Market making for beginners~~', '- ~~How makers earn~~'],
+  ['● The heads-up came through. Nothing to do here: the page carries', '  its own copy and keeps working.', '', 'Open (unchanged, waiting on you)', '1. **Scroll arrow on the cover screen too?** I left it out.', '2. **Commit the design files?** They exist only in the worktree.'],
+  ['● Done. The total is confirmed at **2,790**, and the bar is now', '  solid like the rest.', '', '● The local server has stopped, about 30 seconds after its tab', '  closed. The page is still saved.'],
+  ['● Yes, it was this conversation, and I still have all of it.', '', '  So I will go ahead: first a look at the grid, then the', '  mockups.', '', '● Running 2 commands…']];
+
+const scene = Object.assign({ layout: 'yours', front: 'front', busy: 'busy' }, (() => { try { return JSON.parse(localStorage.getItem('design-scene:' + location.pathname)); } catch { return {}; } })());
+let uid = 0;
+const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+const rect = (x, y, w, h, fill, more = '') => `<rect x="${x}" y="${y}" width="${Math.max(0, w)}" height="${Math.max(0, h)}" fill="${fill}" ${more}/>`;
+
+function tiles(P) {
+  const L = LAYOUTS[scene.layout], n = L.repos.length, at = (r, c) => r < 0 || c < 0 || r >= L.rows || c >= L.cols ? null : L.repos[r * L.cols + c];
+  const xs = [...Array(L.cols + 1)].map((_, i) => Math.floor(W * i / L.cols)), ys = [...Array(L.rows + 1)].map((_, i) => Math.floor(H * i / L.rows));
+  return [...L.repos].map((repo, i) => {
+    const r = Math.floor(i / L.cols), c = i % L.cols, same = (dr, dc) => at(r + dr, c + dc) === repo, shared = [...L.repos].filter(x => x === repo).length > 1;
+    const who = n === 1 ? 3 : i; // full view opens the launch-design tile
+    return { i, repo, name: NAMES[repo], agent: AGENTS[who], branch: BRANCHES[who] || '', alone: n === 1, x: xs[c], y: ys[r], w: xs[c + 1] - xs[c], h: ys[r + 1] - ys[r],
+      color: shared || n === 1 ? P[repo === 'A' ? 0 : 1] : null, up: same(-1, 0), down: same(1, 0), left: same(0, -1), right: same(0, 1),
+      ul: same(-1, -1), ur: same(-1, 1), dl: same(1, -1), dr: same(1, 1),
+      focus: i === (n === 1 ? 0 : n === 6 ? 4 : 3), state: scene.busy === 'busy' && n > 1 ? (i === 0 ? 'done' : i === 2 ? 'needs' : '') : '' };
+  });
+}
+// A tile's share of its group's shape: sides `inset` in where the group ends, out to the tile's edge where it goes on.
+function shape(t, inset, r) {
+  const L = t.x + (t.left ? 0 : inset), R = t.x + t.w - (t.right ? 0 : inset), T = t.y + (t.up ? 0 : inset), B = t.y + t.h - (t.down ? 0 : inset);
+  const on = [!t.up, !t.right, !t.down, !t.left], cr = on.map((o, k) => o && on[(k + 3) % 4] ? r : 0); // corner radius at each side's start
+  const P = [[[L + cr[0], T], [R - cr[1], T]], [[R, T + cr[1]], [R, B - cr[2]]], [[R - cr[2], B], [L + cr[3], B]], [[L, B - cr[3]], [L, T + cr[0]]]];
+  const p = a => a.join(' '), arc = (k, to) => cr[k] ? `A${cr[k]} ${cr[k]} 0 0 1 ${p(to)}` : `L${p(to)}`;
+  let line = '';
+  P.forEach(([a, b], k) => { if (!on[k]) return; const q = (k + 3) % 4;
+    line += on[q] ? (k > 0 && line ? '' : `M${p(P[q][1])}`) + arc(k, a) : `M${p(a)}`; line += `L${p(b)}`; });
+  if (on.every(Boolean)) line += 'Z';
+  const l = t.x + inset, rr = t.x + t.w - inset, tt = t.y + inset, bb = t.y + t.h - inset; // the group's inner corners
+  if (t.up && t.left && !t.ul) line += `M${l} ${t.y}V${tt}H${t.x}`;
+  if (t.up && t.right && !t.ur) line += `M${rr} ${t.y}V${tt}H${t.x + t.w}`;
+  if (t.down && t.left && !t.dl) line += `M${l} ${t.y + t.h}V${bb}H${t.x}`;
+  if (t.down && t.right && !t.dr) line += `M${rr} ${t.y + t.h}V${bb}H${t.x + t.w}`;
+  const fill = `M${p(P[0][0])}L${p(P[0][1])}${arc(1, P[1][0])}L${p(P[1][1])}${arc(2, P[2][0])}L${p(P[2][1])}${arc(3, P[3][0])}L${p(P[3][1])}${arc(0, P[0][0])}Z`;
+  return { line, fill };
+}
+const frame = (x, y, w, h, i, s, r, color, more = '') => s ? `<rect x="${x + i + s / 2}" y="${y + i + s / 2}" width="${w - 2 * i - s}" height="${h - 2 * i - s}" rx="${Math.max(0, r - s / 2)}" fill="none" stroke="${color}" stroke-width="${s}" ${more}/>` : '';
+
+function rich(s, C, base) { // **bold**, ~~link~~
+  return s.split(/(\*\*.+?\*\*|~~.+?~~)/).filter(Boolean).map(p => p.startsWith('**') ? `<tspan font-weight="700">${esc(p.slice(2, -2))}</tspan>` : p.startsWith('~~') ? `<tspan fill="${C.link}">${esc(p.slice(2, -2))}</tspan>` : esc(p)).join('');
+}
+function pane(t, C, box, opacity, repoInStatus = true) { // a Claude pane, in whole letters and rows like the terminal
+  const cols = Math.floor(box.w / CW), rows = Math.floor(box.h / CH), id = 'c' + (++uid), y = r => box.y + r * CH;
+  const text = (r, s, fill = C.fg, col = 0) => s ? `<text x="${box.x + col * CW}" y="${y(r) + 13.5}" fill="${fill}">${rich(s, C)}</text>` : '';
+  const top = rows - 5, lines = [2, 5, 4, 3, 1, 0].flatMap(k => [...TEXTS[(t.i + k) % 6], '']).slice(0, -1).slice(-Math.max(0, top - 2)), from = Math.max(0, top - 2 - lines.length), w = cols * CW;
+  let s = lines.map((l, k) => text(from + k, l, C.fg, 2)).join('');
+  s += text(top - 1, t.state === 'needs' ? '? Allow this command?  1. Yes  2. No' : t.state === 'done' ? '✻ Baked for 48s · done 11:08 PM' : t.i % 2 ? '✻ Brewing… (8s)' : '✻ Cogitated for 3m 39s', t.state === 'needs' ? C.fg : C.dim);
+  const rule = (r, full) => { const name = full && full.length > cols - 6 ? full.slice(0, cols - 7) + '…' : full; const nx = w - (name ? (name.length + 3) * CW : 0), yy = y(r) + 9.5, ln = (a, b) => `<path d="M${box.x + a} ${yy}H${box.x + b}" stroke="${C.dim}"/>`;
+    return ln(0, nx) + (name ? text(r, name, C.dim, cols - name.length - 2) + ln(w - CW * 1.5, w) : ''); };
+  s += rule(top, t.agent) + text(top + 1, '❯') + rule(top + 2) + text(top + 3, `${repoInStatus ? t.name + (t.branch ? '/' + t.branch : '') + ' ' : ''}●2 | Opus (40%) | P:92% U:61% T:66% | RC`, C.dim, 2) + text(top + 4, '▸▸ bypass permissions on', C.red, 2);
+  if (t.focus && scene.front === 'front') s += rect(box.x + 2 * CW, y(top + 1), CW, CH, '#D7BA7D');
+  return { cols, rows, svg: `<clipPath id="${id}"><rect x="${box.x}" y="${box.y}" width="${box.w}" height="${box.h}"/></clipPath><g clip-path="url(#${id})" opacity="${opacity}">${s}</g>` };
+}
+
+// The bar's names, shortened to fit: the branch gives way first, then a long agent name, then the repo.
+const ruler = document.createElement('canvas').getContext('2d');
+const wide = (s, size, bold) => { ruler.font = `${bold} ${size}px -apple-system, BlinkMacSystemFont, sans-serif`; return ruler.measureText(s).width; };
+function names(t, v, room) {
+  const P = { repo: { s: t.name, b: 700 }, branch: { s: t.branch || (v.main ? 'main' : ''), b: 400 }, agent: { s: t.agent, b: 600 } };
+  const total = () => ['repo', 'branch', 'agent'].reduce((a, k) => a + (P[k].s ? wide(P[k].s, v.text, P[k].b) + v.text * 1.3 : 0), 0);
+  for (const [k, min] of [['branch', 4], ['agent', 16], ['repo', 4], ['agent', 4]]) {
+    while (total() > room && P[k].s.replace('…', '').length > min) P[k].s = P[k].s.replace('…', '').slice(0, -1).trimEnd() + '…';
+    if (k === 'branch' && total() > room) P.branch.s = '';
+  }
+  const sep = c => `<tspan font-weight="700"> ${c} </tspan>`, span = (k, o) => `<tspan font-weight="${P[k].b}" opacity="${o}">${esc(P[k].s)}</tspan>`;
+  const place = span('repo', 1) + (P.branch.s ? sep('›') + span('branch', .8) : ''), agent = span('agent', 1);
+  return v.order === 'agent' ? agent + sep('·') + place : place + sep('·') + agent;
+}
+
+const DRAW = {
+  blocks(t, v, C, front, fade) {
+    const g = v.gapT / 2, k = v.stateIn, side = j => (j ? 0 : g) + k;
+    const p = pane(t, C, { x: t.x + v.pad, y: t.y + v.pad, w: t.w - 2 * v.pad, h: t.h - 2 * v.pad }, fade), f = shape(t, g, v.corner).fill;
+    const a = side(t.left), b = side(t.up), w = t.w - a - side(t.right), h = t.h - b - side(t.down), r = Math.max(2, v.corner - k), st = t.state ? C[t.state] : t.focus && front ? (v.focusRepo ? t.color || C.fg : C.focus) : null;
+    let s = `<path d="${f}" fill="${C.bg}"/><path d="${f}" fill="${t.color || C.fg}" opacity="${(t.color ? v.tint : v.tint * .3) / 100}"/>`;
+    if (t.right) s += rect(t.x + t.w - 1, t.y + (t.up ? 0 : g + 10), 1, t.h - (t.up ? 0 : g + 10) - (t.down ? 0 : g + 10), t.color, `opacity="${v.hair / 100}"`);
+    if (t.down) s += rect(t.x + (t.left ? 0 : g + 10), t.y + t.h - 1, t.w - (t.left ? 0 : g + 10) - (t.right ? 0 : g + 10), 1, t.color, `opacity="${v.hair / 100}"`);
+    if (t.state === 'needs') s += `<rect x="${t.x + a}" y="${t.y + b}" width="${w}" height="${h}" rx="${r}" fill="${C.needs}" opacity=".12"/>`;
+    return { ...p, svg: s + p.svg + (st ? frame(t.x + a, t.y + b, w, h, 0, v.stateW, r, st) : '') };
+  },
+  tabs(t, v, C, front, fade) { // the same sums as src/render/pane_frame.zig and renderSessionOverlays
+    const on = t.focus && front && !t.alone, c = t.color || C.dim, LEAST = 18, dim = !on && !t.alone && !(t.state === 'needs' && v.needsBright);
+    const spare = (t.h - LEAST - v.under) % CH, bar = v.free ? Math.min(v.barMax, LEAST + spare) : v.barMax, y0 = t.y + bar, size = Math.min(v.text, bar - 5);
+    const rows = Math.floor((t.h - bar - v.under) / CH), p = pane(t, C, { x: t.x + v.side, y: y0 + Math.floor((t.h - bar - v.under - rows * CH) / 2), w: t.w - 2 * v.side, h: rows * CH }, dim && front ? 1 - v.fade / 100 : fade, v.status);
+    const box = t.state ? 44 : 0;
+    let s = dim ? rect(t.x, y0, t.w, t.h - bar, '#000', `opacity="${v.dimBg / 100}"`) : '';
+    if (t.state === 'needs') s += rect(t.x, y0, t.w, t.h - bar, C.needs, `opacity="${v.wash / 100}"`);
+    s += `<g opacity="${dim ? 1 - v.dimBar / 100 : 1}">` + rect(t.x, t.y, t.w, bar, c, `opacity="${on ? 1 : (t.color ? 1 : .6) * v.tint / 100}"`);
+    s += `<text class="ui" x="${t.x + 8}" y="${t.y + bar / 2 + size * .36}" font-size="${size}" fill="${on ? C.ink : c}">${names(t, { ...v, text: size }, t.w - 16 - box)}</text></g>`;
+    if (box) s += rect(t.x + t.w - box, t.y, box, bar, C[t.state]);
+    s += rect(t.x + t.w - 1, y0, 1, t.h - bar, C.fg, `opacity="${v.div / 100}"`);
+    return { ...p, svg: s + p.svg };
+  }
+};
+
+(window.design ||= {}).draw = (svg, v, look, id) => {
+  const mode = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark', C = THEMES[mode], front = scene.front === 'front', T = tiles(PALS[mode][v.pal]);
+  let view = [0, 0, W, H];
+  if (look === 'detail') { const w = svg.clientWidth || 640, h = svg.clientHeight || 280, m = T[LAYOUTS[scene.layout].cols];
+    view = !m ? [0, 0, w, h] : [id === 'tabs' ? 0 : Math.round(m.x + m.w - w / 2), Math.round(m.y - h / 2), w, h]; }
+  svg.setAttribute('viewBox', view.join(' '));
+  const shown = t => t.x < view[0] + view[2] && t.x + t.w > view[0] && t.y < view[1] + view[3] && t.y + t.h > view[1];
+  const fade = !front && v.away !== 'now' ? .6 : 1, out = T.filter(shown).map(t => ({ t, ...DRAW[id](t, v, C, front, fade) }));
+  let s = rect(0, 0, W, H, C.bg) + (id === 'blocks' ? rect(0, 0, W, H, C.gutter, `opacity="${v.gutter / 100}"`) : '') + out.map(o => o.svg).join('');
+  if (!front && v.away === 'now') s += out.map(o => rect(o.t.x, o.t.y, o.t.w, o.t.h, YELLOW, 'opacity=".2"') + frame(o.t.x, o.t.y, o.t.w, o.t.h, 6, 2, 0, YELLOW, 'opacity=".8"')).join('');
+  if (!front && v.away === 'line') s += frame(0, 0, W, H, 0, 3, 0, mode === 'light' ? '#B78A00' : YELLOW);
+  svg.innerHTML = `<g font-family="'JetBrains Mono', Menlo, monospace" font-size="13.33" style="white-space:pre">${s}</g>`;
+  if (look === 'full') { const c = document.querySelector(`[data-cost="${id}"]`), t = T[0], nc = Math.floor((t.w - 4) / CW), nr = Math.floor((t.h - 24) / CH), d = (a, b, w) => a === b ? '' : `${Math.abs(b - a)} ${w}${Math.abs(b - a) === 1 ? '' : 's'} ${b < a ? 'fewer' : 'more'}`;
+    const diff = [d(nc, out[0].cols, 'column'), d(nr, out[0].rows, 'row')].filter(Boolean).join(', '); if (c) c.textContent = `Text per tile: ${out[0].cols} × ${out[0].rows}` + (diff ? ` (${diff} than now)` : ' (same as now)'); }
+};
+
+// Which controls are open, remembered per design.
+document.querySelectorAll('details.ctl').forEach(d => { const k = 'design-open:' + location.pathname + '#' + d.closest('.sec').id;
+  try { d.open = localStorage.getItem(k) === '1'; } catch {}
+  d.addEventListener('toggle', () => { try { localStorage.setItem(k, d.open ? '1' : '0'); } catch {} design.render(); }); });
+
+// The scene: the same moment for every design.
+document.querySelectorAll('.seg').forEach(seg => {
+  const k = seg.dataset.scene, show = () => seg.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.value === scene[k])));
+  seg.addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; scene[k] = b.value; try { localStorage.setItem('design-scene:' + location.pathname, JSON.stringify(scene)); } catch {} show(); design.render(); });
+  show();
+});
+new MutationObserver(() => design.render()).observe(document.documentElement, { attributeFilter: ['data-theme'] });
+let rz; addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(() => design.render(), 80); });
+const big = document.getElementById('big'), bigSvg = big.querySelector('svg');
+document.querySelectorAll('.main').forEach(m => m.addEventListener('click', () => { bigSvg.dataset.draw = m.dataset.draw; design.render(); big.showModal(); }));
+big.addEventListener('click', () => big.close());
+big.addEventListener('close', () => { delete bigSvg.dataset.draw; bigSvg.innerHTML = ''; });
+</script>
+</body>
+</html>
