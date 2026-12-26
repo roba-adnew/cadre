@@ -91,7 +91,7 @@
     .seg button { padding: 6px 9px; }
     .ctl { position: static; max-height: none; }
   }
-  .ui { font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+  .ui { font-family: 'JetBrains Mono', Menlo, monospace; }
 
   /* Controls sit on the right when open; closed, only their button stays on the title's line and the examples take the full width. */
   .sec { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-areas: "head" "ctl" "art"; gap: 0 32px; position: relative; }
@@ -274,9 +274,9 @@ function pane(t, C, box, opacity, repoInStatus = true) { // a Claude pane, in wh
 
 // The bar's names, shortened to fit: the branch gives way first, then a long agent name, then the repo.
 const ruler = document.createElement('canvas').getContext('2d');
-const wide = (s, size, bold) => { ruler.font = `${bold} ${size}px -apple-system, BlinkMacSystemFont, sans-serif`; return ruler.measureText(s).width; };
+const wide = (s, size, bold) => { ruler.font = `${bold} ${size}px 'JetBrains Mono', Menlo, monospace`; return ruler.measureText(s).width; };
 function names(t, v, room) {
-  const P = { repo: { s: t.name, b: 700 }, branch: { s: t.branch || (v.main ? 'main' : ''), b: 400 }, agent: { s: t.agent, b: 600 } };
+  const P = { repo: { s: t.name, b: 700 }, branch: { s: t.branch || (v.main ? 'main' : ''), b: 400 }, agent: { s: t.agent, b: 700 } };
   const total = () => ['repo', 'branch', 'agent'].reduce((a, k) => a + (P[k].s ? wide(P[k].s, v.text, P[k].b) + v.text * 1.3 : 0), 0);
   for (const [k, min] of [['branch', 4], ['agent', 16], ['repo', 4], ['agent', 4]]) {
     while (total() > room && P[k].s.replace('…', '').length > min) P[k].s = P[k].s.replace('…', '').slice(0, -1).trimEnd() + '…';
@@ -287,6 +287,7 @@ function names(t, v, room) {
   return v.order === 'agent' ? agent + sep('·') + place : place + sep('·') + agent;
 }
 
+const mode = () => document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
 const DRAW = {
   blocks(t, v, C, front, fade) {
     const g = v.gapT / 2, k = v.stateIn, side = j => (j ? 0 : g) + k;
@@ -305,8 +306,8 @@ const DRAW = {
     const box = t.state ? 44 : 0;
     let s = dim ? rect(t.x, y0, t.w, t.h - bar, '#000', `opacity="${v.dimBg / 100}"`) : '';
     if (t.state === 'needs') s += rect(t.x, y0, t.w, t.h - bar, C.needs, `opacity="${v.wash / 100}"`);
-    s += `<g opacity="${dim ? 1 - v.dimBar / 100 : 1}">` + rect(t.x, t.y, t.w, bar, c, `opacity="${on ? 1 : (t.color ? 1 : .6) * v.tint / 100}"`);
-    s += `<text class="ui" x="${t.x + 8}" y="${t.y + bar / 2 + size * .36}" font-size="${size}" fill="${on ? C.ink : c}">${names(t, { ...v, text: size }, t.w - 16 - box)}</text></g>`;
+    s += `<g opacity="${dim ? 1 - v.dimBar / 100 : 1}">` + rect(t.x, t.y, t.w, bar, on && !t.color && mode() === 'dark' ? '#545658' : c, `opacity="${on ? 1 : (t.color ? 1 : .6) * v.tint / 100}"`);
+    s += `<text class="ui" x="${t.x + 8}" y="${t.y + bar / 2 + size * .36}" font-size="${size}" fill="${on ? (t.color || mode() === 'light' ? C.ink : '#f0f0f0') : mode() === 'light' ? c : `color-mix(in srgb, ${c}, #fff 35%)`}">${names(t, { ...v, text: size }, t.w - 16 - box)}</text></g>`;
     if (box) s += rect(t.x + t.w - box, t.y, box, bar, C[t.state]);
     s += rect(t.x + t.w - 1, y0, 1, t.h - bar, C.fg, `opacity="${v.div / 100}"`);
     return { ...p, svg: s + p.svg };

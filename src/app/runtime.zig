@@ -2652,7 +2652,7 @@ const Window = struct {
 
         self.render_cache = try renderer_mod.RenderCache.init(allocator, grid_layout.max_terminals);
         errdefer self.render_cache.deinit();
-        self.render_cache.bar_fonts.other_path = app.ui_font_cache.regular_path;
+        self.render_cache.bar_fonts.source = &app.shared_font_cache;
 
         self.foreground_cache = ForegroundProcessCache{};
 

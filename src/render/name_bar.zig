@@ -1,6 +1,7 @@
 //! The text in a pane's name bar: repo, branch or worktree, agent.
 const std = @import("std");
 const c = @import("../c.zig");
+const FontCache = @import("../font_cache.zig").FontCache;
 const git_dir = @import("../git_dir.zig");
 
 const log = std.log.scoped(.name_bar);
@@ -23,19 +24,15 @@ pub const Names = struct {
     }
 };
 
-const Weight = enum { regular, semibold, bold };
+const Weight = enum { regular, bold };
 
-/// The system font in the bar's three weights.
+/// The terminal's own font, at the bar's size.
 pub const Fonts = struct {
+    /// Where the terminal's font files are; set before the first frame.
+    source: ?*const FontCache = null,
     size: c_int = 0,
-    faces: [3]?*c.TTF_Font = @splat(null),
+    faces: [2]?*c.TTF_Font = @splat(null),
     fallbacks: [2]?*c.TTF_Font = @splat(null),
-    /// The font to use where there is no San Francisco (Linux).
-    other_path: ?[:0]const u8 = null,
-
-    const system_path = "/System/Library/Fonts/SFNS.ttf";
-    /// SFNS.ttf's named weights, as FreeType numbers them (from 1).
-    const instance = [3]i64{ 4, 6, 7 };
 
     pub fn deinit(self: *Fonts) void {
         for (&self.faces) |*face| close(face);
@@ -50,15 +47,14 @@ pub const Fonts = struct {
 
     /// Open the fonts at `size` px, if they aren't already.
     pub fn use(self: *Fonts, size: c_int) void {
+        const source = self.source orelse return;
         if (self.size == size) return;
         self.deinit();
         self.size = size;
-        const px: f32 = @floatFromInt(size);
-        const others = [2][*:0]const u8{ "/System/Library/Fonts/Supplemental/Arial Unicode.ttf", "/System/Library/Fonts/Apple Color Emoji.ttc" };
-        for (others, &self.fallbacks) |path, *face| face.* = c.TTF_OpenFont(path, px);
-        for (instance, &self.faces) |number, *face| {
-            face.* = openInstance(system_path, px, number) orelse if (self.other_path) |path| c.TTF_OpenFont(path.ptr, px) else null;
-            const f = face.* orelse {
+        self.fallbacks = .{ open(source.symbol_path, size), open(source.emoji_path, size) };
+        self.faces = .{ open(source.regular_path, size), open(source.bold_path orelse source.regular_path, size) };
+        for (self.faces) |face| {
+            const f = face orelse {
                 log.warn("no font for the name bars: {s}", .{c.SDL_GetError()});
                 continue;
             };
@@ -70,14 +66,8 @@ pub const Fonts = struct {
         }
     }
 
-    fn openInstance(path: [:0]const u8, px: f32, number: i64) ?*c.TTF_Font {
-        const props = c.SDL_CreateProperties();
-        if (props == 0) return null;
-        defer c.SDL_DestroyProperties(props);
-        if (!c.SDL_SetStringProperty(props, c.TTF_PROP_FONT_CREATE_FILENAME_STRING, path.ptr) or
-            !c.SDL_SetFloatProperty(props, c.TTF_PROP_FONT_CREATE_SIZE_FLOAT, px) or
-            !c.SDL_SetNumberProperty(props, c.TTF_PROP_FONT_CREATE_FACE_NUMBER, number << 16)) return null;
-        return c.TTF_OpenFontWithProperties(props);
+    fn open(path: ?[:0]const u8, size: c_int) ?*c.TTF_Font {
+        return c.TTF_OpenFont((path orelse return null).ptr, @floatFromInt(size));
     }
 
     fn width(self: *const Fonts, text: []const u8, weight: Weight) c_int {
@@ -103,7 +93,7 @@ const Fitted = struct {
     lens: [3]usize = @splat(0),
     cut: [3]bool = @splat(false),
 
-    const weights = [3]Weight{ .bold, .regular, .semibold };
+    const weights = [3]Weight{ .bold, .regular, .bold };
     const repo = 0;
     const branch = 1;
     const agent = 2;

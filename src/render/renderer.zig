@@ -39,6 +39,8 @@ const unfocused_opacity: f32 = 0.55;
 /// The name bars' tint, and a grey one's (a repo with one terminal showing).
 const bar_tint: f32 = 0.21;
 const bar_tint_grey: f32 = bar_tint * 0.6;
+/// How far a tinted bar's text goes from the bar's colour toward white (dark theme).
+const bar_text_lift: f32 = 0.35;
 /// The box at a bar's right end that says "done" or "needs you" by its colour.
 const status_box_pt: c_int = 44;
 const needs_you_tint: f32 = 0.12;
@@ -794,7 +796,9 @@ fn renderSessionOverlays(
     const bar = Rect{ .x = rect.x, .y = rect.y, .w = rect.w, .h = head.bar };
     const color = view.repo_color orelse colors.shadeToward(theme.foreground, theme.background, 0.4);
     fillRect(renderer, bar, theme.background, 1);
-    fillRect(renderer, bar, color, if (picked) 1 else if (view.repo_color != null) bar_tint else bar_tint_grey);
+    // Under light text (dark theme), so darker than the grey the tint is made of.
+    const solid = if (view.repo_color == null and !theme.isLight()) colors.shadeToward(theme.foreground, theme.background, 0.68) else color;
+    fillRect(renderer, bar, if (picked) solid else color, if (picked) 1 else if (view.repo_color != null) bar_tint else bar_tint_grey);
 
     var room = bar.w;
     if (has_attention) {
@@ -804,7 +808,15 @@ fn renderSessionOverlays(
         fillRect(renderer, .{ .x = bar.x + room, .y = bar.y, .w = box_w, .h = bar.h }, status, @as(f32, @floatFromInt(status.a)) / 255);
     }
     const margin = dpi.scale(8, ui_scale);
-    const ink = if (!picked) color else if (theme.isLight()) c.SDL_Color{ .r = 255, .g = 255, .b = 255, .a = 255 } else c.SDL_Color{ .r = 29, .g = 29, .b = 27, .a = 255 };
+    const white = c.SDL_Color{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    const ink = if (!picked)
+        (if (theme.isLight()) color else colors.shadeToward(color, white, bar_text_lift))
+    else if (theme.isLight())
+        white
+    else if (view.repo_color == null) // on the solid grey
+        c.SDL_Color{ .r = 240, .g = 240, .b = 240, .a = 255 }
+    else
+        c.SDL_Color{ .r = 29, .g = 29, .b = 27, .a = 255 };
     room -= margin * 2;
     const label = &cache_entry.label;
     label.update(renderer, bar_fonts, name_bar.Names.of(session), ink, room);
