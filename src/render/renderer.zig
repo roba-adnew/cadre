@@ -4,6 +4,7 @@ const colors = @import("../colors.zig");
 const ghostty_vt = @import("ghostty-vt");
 const app_state = @import("../app/app_state.zig");
 const grid_layout = @import("../app/grid_layout.zig");
+const prompt_box = @import("../app/prompt_box.zig");
 const geom = @import("../geom.zig");
 const easing = @import("../anim/easing.zig");
 const font_mod = @import("../font.zig");
@@ -504,6 +505,8 @@ fn renderSessionContent(
     const active_row_offset = activeScreenRowOffset(term_rows, visible_rows, cursor_row, is_grid_view, view.is_viewing_scrollback);
 
     const active_selection = screen.selection;
+    // The agent's name on Claude's input box is in the name bar already.
+    const rule_label = if (view.is_viewing_scrollback) null else prompt_box.ruleLabel(&terminal);
 
     var row: usize = 0;
     while (row < visible_rows) : (row += 1) {
@@ -528,10 +531,11 @@ fn renderSessionContent(
         var col: usize = 0;
         while (col < visible_cols) : (col += 1) {
             const source_row = row + active_row_offset;
+            const on_label = if (rule_label) |label| label.covers(col, source_row) else false;
             const list_cell = pages.getCell(if (view.is_viewing_scrollback)
                 .{ .viewport = .{ .x = @intCast(col), .y = @intCast(row) } }
             else
-                .{ .active = .{ .x = @intCast(col), .y = @intCast(source_row) } }) orelse continue;
+                .{ .active = .{ .x = if (on_label) 0 else @intCast(col), .y = @intCast(source_row) } }) orelse continue;
 
             const cell = list_cell.cell;
             const cp: u21 = if (cell.content_tag == .codepoint or cell.content_tag == .codepoint_grapheme) cell.content.codepoint else 0;

@@ -122,6 +122,39 @@ pub fn ruleName(terminal: *const ghostty_vt.Terminal, buf: []u8) ?[]const u8 {
     return nameOnRule(buf[0..len]);
 }
 
+/// Cells of the active screen: columns `start` up to `end` of `row`.
+pub const RuleLabel = struct {
+    row: usize,
+    start: usize,
+    end: usize,
+
+    pub fn covers(self: RuleLabel, col: usize, row: usize) bool {
+        return row == self.row and col >= self.start and col < self.end;
+    }
+};
+
+/// Where the box's top rule is broken by the name `ruleName` reads (blanks
+/// around it included). The renderer draws the rule through it: the pane's name
+/// bar has the name already.
+pub fn ruleLabel(terminal: *const ghostty_vt.Terminal) ?RuleLabel {
+    if (terminal.cols < 2) return null;
+    var kinds_buf: [whole_screen_rows]RowKind = undefined;
+    const kinds = rowKinds(terminal, &kinds_buf);
+    const box = locate(kinds) orelse return null;
+    const row = terminal.rows - kinds.len + box.top_rule;
+    var start: usize = 0;
+    while (start < terminal.cols and cellCodepoint(terminal, start, row) == rule_char) start += 1;
+    var tail: usize = terminal.cols;
+    while (tail > start and isBlank(cellCodepoint(terminal, tail - 1, row))) tail -= 1;
+    var end = tail;
+    while (end > start and cellCodepoint(terminal, end - 1, row) == rule_char) end -= 1;
+    return if (end == start or end == tail) null else .{ .row = row, .start = start, .end = end };
+}
+
+fn isBlank(cp: u21) bool {
+    return cp == 0 or cp == ' ' or cp == 0xA0;
+}
+
 /// The text set in a rule's run of "─" (" analyst ─" gives "analyst"), or
 /// null for a bare rule.
 pub fn nameOnRule(row: []const u8) ?[]const u8 {
@@ -411,6 +444,21 @@ test "ruleName reads the agent's name off the box's top rule" {
     var bare = try testTerminal(allocator, "", .plain);
     defer bare.deinit(allocator);
     try testing.expect(ruleName(&bare, &buf) == null);
+}
+
+test "ruleLabel covers the name on the top rule and nothing else" {
+    const allocator = testing.allocator;
+    const under = "\n❯\u{A0}\n" ++ "─" ** 40 ++ "\n  status";
+    var named = try ghostty_vt.Terminal.init(allocator, .{ .cols = 40, .rows = 8, .max_scrollback = 0 });
+    defer named.deinit(allocator);
+    try named.screens.active.testWriteString("reply\n\n" ++ "─" ** 30 ++ " analyst ─" ++ under);
+    const label = ruleLabel(&named) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(RuleLabel{ .row = 2, .start = 30, .end = 39 }, label);
+    try testing.expect(label.covers(38, 2) and !label.covers(39, 2) and !label.covers(30, 3));
+
+    var bare = try testTerminal(allocator, "", .plain);
+    defer bare.deinit(allocator);
+    try testing.expect(ruleLabel(&bare) == null);
 }
 
 test "nameOnRule takes the text inside a rule" {
